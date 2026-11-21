@@ -1,6 +1,7 @@
 import { useQuery } from '@tanstack/react-query'
 import { CircleCheck, CircleX, Info, RefreshCw } from 'lucide-react'
 import { useState } from 'react'
+import { BugsSection } from '@/components/BugsSection'
 import { MonthlyChart } from '@/components/charts/MonthlyChart'
 import { StarButton } from '@/components/StarButton'
 import { Button } from '@/components/ui/button'
@@ -307,6 +308,8 @@ export default function MetricsPage() {
           </Table>
         </CardContent>
       </Card>
+
+      <BugsSection team={team} jiraConfigured={status?.jira} />
     </div>
   )
 }

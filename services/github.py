@@ -148,28 +148,6 @@ class GitHubService:
             return None, False
 
     @staticmethod
-    def merge_pr(repo: str, pr_number: int):
-        """
-        Merge a pull request
-
-        Args:
-            repo: Repository name (format: owner/repo)
-            pr_number: The number of the pull request to merge
-        """
-        merge_url = _get_url(f"repos/{repo}/pulls/{pr_number}/merge")
-        merge_payload = {
-            "commit_title": f"Merge {pr_number}",
-            "commit_message": f"Merge {pr_number}",
-            "merge_method": "merge",
-        }
-        response = requests.put(merge_url, headers=_get_headers(repo), json=merge_payload)
-        if response.status_code == 200:
-            return True
-        else:
-            rprint(response.text)
-            return False
-
-    @staticmethod
     def is_token_valid():
         """Check if the GitHub token is set and valid"""
         if not GITHUB_TOKEN:

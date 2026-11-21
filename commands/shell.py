@@ -61,6 +61,8 @@ def register_shell_command(cli, repositories, github_token, TiamatContext):
                     "workflows",
                     "run",
                     "bump",
+                    "merge",
+                    "prstatus",
                 )
 
                 first_word = line_parts[0]
@@ -70,7 +72,7 @@ def register_shell_command(cli, repositories, github_token, TiamatContext):
                     # Determine if we're at the position where a repo should be completed
                     repo_position = False
 
-                    if first_word == "releases" and current_position == 1:
+                    if first_word in ("releases", "merge", "prstatus") and current_position == 1:
                         # For 'releases', the repo is the first argument
                         repo_position = True
                     elif first_word in ("check", "createpr"):

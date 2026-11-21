@@ -13,7 +13,7 @@ Click command registrations, one module per feature area. Each module exposes a 
 | `__init__.py` | Empty package marker |
 | `actions.py` | Registers `run` (arbitrary workflow dispatch) and `deploy` (preset-based workflow dispatch with environment configs for staging/prod/demo) |
 | `help.py` | Registers `help` command; displays categorized command table using `COMMAND_CATEGORIES` |
-| `merge.py` | Registers `merge` command; merges a specific PR by number with confirmation prompt |
+| `merge.py` | Registers `prstatus` (is a PR approved?) and `merge` (merges an approved PR with a merge commit, after confirmation); both default to the open base←head PR |
 | `release.py` | Registers `bump` (semver bump + GitHub release creation) and `releases` (list recent releases) |
 | `shell.py` | Registers `shell` command; starts a readline-based interactive REPL with tab completion and command history |
 | `slack.py` | Registers `send` command; sends a free-form message to a Slack channel |

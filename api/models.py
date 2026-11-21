@@ -35,6 +35,8 @@ class ProjectTeam(SQLModel, table=True):
 class Team(SQLModel, table=True):
     id: int | None = Field(default=None, primary_key=True)
     name: str = Field(unique=True, index=True)
+    # Jira project keys (e.g. ["S3", "FND"]) whose bugs count toward this team.
+    jira_projects: list[str] = Field(default_factory=list, sa_column=Column(JSON, nullable=False))
 
     projects: list["Project"] = Relationship(back_populates="teams", link_model=ProjectTeam)
 
@@ -159,3 +161,27 @@ class Integration(SQLModel, table=True):
     name: str
     enabled: bool = True
     config: dict = Field(default_factory=dict, sa_column=Column(JSON, nullable=False))
+
+
+class JiraIssue(SQLModel, table=True):
+    """A Jira bug, synced for created-vs-resolved metrics (see api/bugs.py)."""
+
+    __tablename__ = "jira_issue"
+
+    id: int = Field(primary_key=True, description="Jira's issue id (stable across moves)")
+    key: str = Field(index=True)
+    project_key: str = Field(index=True)
+    issue_type: str
+    summary: str | None = None
+    status: str
+    # Jira status category: new, indeterminate or done.
+    status_category: str
+    resolution: str | None = None
+    priority: str | None = None
+    labels: list = Field(default_factory=list, sa_column=Column(JSON, nullable=False))
+    created_at: datetime = Field(index=True)
+    # When it reached a done status: Jira's resolution date, or the status-category change
+    # for workflows that close without setting a resolution. None while open.
+    resolved_at: datetime | None = Field(default=None, index=True)
+    updated_at: datetime | None = None
+    synced_at: datetime = Field(default_factory=utcnow)

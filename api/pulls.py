@@ -11,6 +11,15 @@ log = logging.getLogger("tiamat.pulls")
 
 FRONTEND_TAG = "frontend"
 
+# (base, head) pairs that move code between long-lived branches. These PRs are merged with a
+# merge commit only, so the branches keep sharing history.
+RELEASE_PAIRS = {("main", "release"), ("release", "develop")}
+
+
+def is_release_flow(base: str, head: str, cfg_base: str, cfg_head: str) -> bool:
+    """A release-flow PR: one of `RELEASE_PAIRS`, or the project's configured base<-head."""
+    return (base, head) in RELEASE_PAIRS or (base, head) == (cfg_base, cfg_head)
+
 
 def _target(project: Project, base: str | None = None, head: str | None = None) -> dict:
     # Plain values only: these go to worker threads.
@@ -34,14 +43,76 @@ def _describe(exc: Exception, t: dict) -> str:
 
 
 def _check_one(t: dict) -> dict:
-    result = t | {"ahead_by": None, "commits": [], "open_pr_url": None, "error": None}
+    result = t | {
+        "ahead_by": None,
+        "commits": [],
+        "open_pr_url": None,
+        "open_pr": None,
+        "error": None,
+    }
     try:
         result |= gh.compare_branches(t["repo"], t["base"], t["head"])
         if result["ahead_by"]:
-            result["open_pr_url"] = gh.find_open_pull_request(t["repo"], t["base"], t["head"])
+            pr = gh.open_pull_request(t["repo"], t["base"], t["head"])
+            if pr:
+                result["open_pr_url"] = pr["html_url"]
+                result["open_pr"] = _open_pr_status(t["repo"], pr)
     except Exception as exc:  # noqa: BLE001 - report per project
         result["error"] = _describe(exc, t)
     return result
+
+
+def _open_pr_status(repo: str, pr: dict) -> dict:
+    try:
+        return gh.pull_request_status(repo, pr["number"]) | {"error": None}
+    except Exception as exc:  # noqa: BLE001 - the pending check itself still worked
+        return {"number": pr["number"], "url": pr["html_url"], "error": str(exc)}
+
+
+class MergeError(Exception):
+    def __init__(self, message: str, status_code: int = 409):
+        super().__init__(message)
+        self.status_code = status_code
+
+
+def merge(
+    repo: str,
+    number: int,
+    expected_sha: str,
+    method: str = "merge",
+    release_pair: tuple[str, str] | None = None,
+) -> dict:
+    """Merge an approved PR with `method`. `expected_sha` is the head the user saw approved;
+    if anything was pushed since, refuse instead of merging unreviewed code. Release-flow PRs
+    (`RELEASE_PAIRS`, plus `release_pair`, the project's configured (base, head)) only take a
+    merge commit."""
+    status = gh.pull_request_status(repo, number)
+    if status["state"] != "open":
+        raise MergeError(f"PR #{number} is {status['state']}")
+    if status["draft"]:
+        raise MergeError(f"PR #{number} is a draft")
+    if status["head_sha"] != expected_sha:
+        raise MergeError(f"PR #{number} has new commits since you checked; check it again")
+    if not status["approved"]:
+        who = ", ".join(status["changes_requested_by"])
+        raise MergeError(
+            f"PR #{number} has changes requested by {who}"
+            if who
+            else f"PR #{number} is not approved yet"
+        )
+    pair = (status["base"], status["head"])
+    if method != "merge" and (
+        pair in RELEASE_PAIRS
+        or (release_pair is not None and is_release_flow(*pair, *release_pair))
+    ):
+        raise MergeError("Release-flow PRs can only be merged with a merge commit", 422)
+    try:
+        merged = gh.merge_pull_request(repo, number, expected_sha, method)
+    except gh.GitHubError as exc:
+        if exc.status in (405, 409, 422):  # blocked by branch protection, conflicts, head moved
+            raise MergeError(f"GitHub refused the merge: {exc}") from None
+        raise
+    return {"merged": True, "sha": merged.get("sha"), "url": status["url"], "number": number}
 
 
 def check(projects: list[Project], base: str | None = None, head: str | None = None) -> list[dict]:

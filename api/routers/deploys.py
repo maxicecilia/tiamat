@@ -15,6 +15,7 @@ from api.schemas import (
     SyncRunRead,
 )
 from services import github_api as gh
+from services import jira_api as jira
 from services.slack import SlackService
 
 router = APIRouter(tags=["deploys"])
@@ -35,7 +36,11 @@ def _get_project(session: Session, project_id: int) -> Project:
 
 @router.get("/status")
 def integration_status():
-    return {"github": gh.is_configured(), "slack": SlackService.is_configured()}
+    return {
+        "github": gh.is_configured(),
+        "slack": SlackService.is_configured(),
+        "jira": jira.is_configured(),
+    }
 
 
 @router.get("/deploys/overview", response_model=list[DeployOverviewRow])

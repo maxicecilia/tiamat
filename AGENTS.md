@@ -43,6 +43,8 @@ A Python CLI tool for managing GitHub repositories across an organization. Tiama
 - Change models in `api/models.py`, then `uv run alembic revision --autogenerate -m "..."`. Never edit the DB by hand.
 - `api/seed.py` runs once per DB (a `SyncRun(kind="seed")` marker). After that the DB, not `.env`, is the source of truth.
 - Add shadcn components with `npx shadcn@latest add <name>` from `frontend/`.
+- Jira bug metrics: `api/bugs.py` (sync + created/resolved per day) via `services/jira_api.py` (JIRA_URL/JIRA_USER/JIRA_TOKEN, classic API token; JIRA_BUG_TYPES, default `Bug`). Each `Team.jira_projects` lists the Jira project keys counted for it.
+- PR Queue (green head, `/prs`): `GET /api/pr-queue` built live by `api/queue.py` from two GraphQL passes in `services/github_api.py` (`list_open_pulls`, then `pull_details` for your PRs only); no DB. "Me" is the `GITHUB_TOKEN` user (`token_login(None)`), never an org token's login. Release-flow PRs (`api/pulls.py` `is_release_flow`) merge with a merge commit only; `pulls.merge` enforces it (422).
 
 ### Testing Requirements
 - Run tests: `uv run pytest`

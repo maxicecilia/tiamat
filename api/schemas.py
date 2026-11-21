@@ -12,14 +12,21 @@ from api.models import WorkflowVersion
 class TeamRead(SQLModel):
     id: int
     name: str
+    jira_projects: list[str] = []
 
 
 class TeamWithCount(TeamRead):
     project_count: int = 0
 
 
-class TeamUpdate(SQLModel):
+class TeamCreate(SQLModel):
     name: str
+    jira_projects: list[str] = []
+
+
+class TeamUpdate(SQLModel):
+    name: str | None = None
+    jira_projects: list[str] | None = None
 
 
 class TagRead(SQLModel):

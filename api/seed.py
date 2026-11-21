@@ -139,12 +139,28 @@ def backfill_teams_from_env(session: Session) -> int:
     return added
 
 
+# Initial team -> Jira projects whose bugs count for it. Edited from Settings afterwards.
+DEFAULT_JIRA_PROJECTS = {"fnd": ["S3", "FND", "CMP"], "ml": ["ML"]}
+
+
+def seed_jira_projects(session: Session) -> int:
+    """Give teams without Jira projects their default ones (creating the team if needed)."""
+    updated = 0
+    for team in resolve_teams(session, list(DEFAULT_JIRA_PROJECTS)):
+        if not team.jira_projects:
+            team.jira_projects = DEFAULT_JIRA_PROJECTS[team.name]
+            session.add(team)
+            updated += 1
+    return updated
+
+
 def seed(session: Session) -> dict[str, int]:
     result = _once(session, "seed", _seed_projects_and_presets) or {
         "projects": 0,
         "workflow_presets": 0,
     }
     result["team_memberships"] = _once(session, "seed-teams", backfill_teams_from_env) or 0
+    result["jira_projects"] = _once(session, "seed-jira", seed_jira_projects) or 0
     return result
 
 

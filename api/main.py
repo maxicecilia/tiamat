@@ -20,7 +20,7 @@ from api.db import engine
 from api.deploys import poll_active
 from api.migrate import upgrade_to_head
 from api.releases import close_interrupted_runs
-from api.routers import bump, deploys, metrics, projects, pulls, tags, teams, workflows
+from api.routers import bugs, bump, deploys, metrics, projects, pulls, tags, teams, workflows
 from api.seed import seed
 
 STATIC_DIR = ROOT_DIR / "frontend" / "dist"
@@ -77,6 +77,7 @@ for router in (
     metrics.router,
     pulls.router,
     bump.router,
+    bugs.router,
 ):
     app.include_router(router, prefix="/api")
 

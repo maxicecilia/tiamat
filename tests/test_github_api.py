@@ -241,3 +241,208 @@ def test_org_specific_token(monkeypatch):
     monkeypatch.setenv("GITHUB_TOKEN_MY_ORG", "org-token")
     assert github._get_headers("my-org/app")["Authorization"] == "token org-token"
     assert github._get_headers("other/app")["Authorization"] == "token default-token"
+
+
+# --- GraphQL (PR Queue) -----------------------------------------------------------------
+
+
+@pytest.fixture
+def gql(monkeypatch):
+    """Fake GraphQL endpoint: records (url, headers, json) and pops queued responses."""
+    from services import github
+
+    log, queue = [], []
+    monkeypatch.setattr(gh, "is_configured", lambda: True)
+    monkeypatch.setattr(github, "GITHUB_TOKEN", "default-token")
+    monkeypatch.setenv("GITHUB_TOKEN_ACME", "acme-token")
+
+    def fake_request(method, url, **kwargs):
+        log.append((method, url, kwargs["headers"], kwargs.get("json")))
+        return queue.pop(0)
+
+    monkeypatch.setattr(requests, "request", fake_request)
+    return log, queue
+
+
+def test_graphql_posts_with_org_token_and_preview_header(gql):
+    log, queue = gql
+    queue.append(Resp(200, {"data": {"viewer": {"login": "me"}}}))
+    out = gh.graphql("query { viewer { login } }", {"a": 1}, "acme/api")
+    assert out == {"data": {"viewer": {"login": "me"}}, "errors": []}
+    method, url, headers, body = log[0]
+    assert (method, url) == ("POST", "https://api.github.com/graphql")
+    assert headers["Authorization"] == "token acme-token"
+    assert headers["Accept"] == gh.MERGE_INFO_PREVIEW
+    assert body == {"query": "query { viewer { login } }", "variables": {"a": 1}}
+
+
+def test_graphql_partial_errors_are_returned_but_no_data_raises(gql):
+    _, queue = gql
+    queue.append(Resp(200, {"data": {"r0": None}, "errors": [{"message": "nope", "path": ["r0"]}]}))
+    assert gh.graphql("q")["errors"][0]["message"] == "nope"
+    queue.append(Resp(200, {"data": None, "errors": [{"message": "Bad credentials"}]}))
+    with pytest.raises(gh.GitHubError, match="Bad credentials"):
+        gh.graphql("q")
+    queue.append(Resp(502, {"message": "Bad gateway"}))
+    with pytest.raises(gh.GitHubError) as exc:
+        gh.graphql("q")
+    assert exc.value.status == 502
+
+
+def _pr_node(number, login="ann", typename="User", **over):
+    return {
+        "id": f"PR_{number}",
+        "number": number,
+        "title": f"PR {number}",
+        "url": f"https://github.com/acme/api/pull/{number}",
+        "isDraft": False,
+        "createdAt": "2026-11-01T10:00:00Z",
+        "baseRefName": "main",
+        "headRefName": "feature/x",
+        "headRefOid": "sha1",
+        "reviewDecision": "CHANGES_REQUESTED",
+        "author": {"login": login, "__typename": typename},
+    } | over
+
+
+def test_list_open_pulls_normalizes_repos(gql):
+    log, queue = gql
+    queue.append(
+        Resp(
+            200,
+            {
+                "data": {
+                    "viewer": {"login": "svc"},
+                    "r0": {
+                        "nameWithOwner": "acme/api",
+                        "mergeCommitAllowed": True,
+                        "squashMergeAllowed": False,
+                        "rebaseMergeAllowed": True,
+                        "pullRequests": {
+                            "totalCount": 51,
+                            "nodes": [
+                                _pr_node(1),
+                                _pr_node(2, author=None, reviewDecision=None),
+                            ],
+                        },
+                    },
+                    "r1": None,
+                },
+                "errors": [{"message": "Could not resolve to a Repository", "path": ["r1"]}],
+            },
+        )
+    )
+    out = gh.list_open_pulls(["acme/api", "acme/gone"])
+    query, variables = log[0][3]["query"], log[0][3]["variables"]
+    assert "states: OPEN" in query
+    assert variables == {"o0": "acme", "n0": "api", "o1": "acme", "n1": "gone"}
+    assert out["viewer"] == "svc"
+    api = out["repos"]["acme/api"]
+    assert api["allowed"] == {"merge": True, "squash": False, "rebase": True}
+    assert api["truncated"] is True
+    first, ghost = api["pulls"]
+    assert first["author"] == {"login": "ann", "bot": False}
+    assert (first["base"], first["head"], first["head_sha"]) == ("main", "feature/x", "sha1")
+    assert first["review_decision"] == "changes_requested"
+    assert "reviewDecision" in query
+    assert ghost["author"] == {"login": None, "bot": False}
+    assert ghost["review_decision"] is None
+    assert out["repos"]["acme/gone"] == {"error": "Could not resolve to a Repository"}
+    assert first["last_activity"] is None
+
+
+def _who(login, typename="User"):
+    return {"login": login, "__typename": typename}
+
+
+def test_last_activity_is_newest_by_someone_else():
+    pr = _pr_node(
+        1,
+        comments={
+            "nodes": [
+                {"createdAt": "2026-11-05T10:00:00Z", "author": _who("bob")},
+                {"createdAt": "2026-11-09T10:00:00Z", "author": _who("ann")},  # the author
+                {"createdAt": "2026-11-10T10:00:00Z", "author": _who("codecov", "Bot")},
+                {"createdAt": "2026-11-11T10:00:00Z", "author": None},  # ghost
+            ]
+        },
+        reviews={
+            "nodes": [
+                {"submittedAt": "2026-11-07T10:00:00Z", "author": _who("cy")},
+                {"submittedAt": None, "author": _who("dee")},  # pending, not submitted
+            ]
+        },
+    )
+    assert gh._last_activity(pr) == {"login": "cy", "at": "2026-11-07T10:00:00Z", "kind": "review"}
+    only_author = _pr_node(2, comments={"nodes": [{"createdAt": "2026-11-05T10:00:00Z", "author": _who("ann")}]})
+    assert gh._last_activity(only_author) is None
+
+
+def test_pull_details_maps_reviews_threads_and_comments(gql):
+    log, queue = gql
+    queue.append(
+        Resp(
+            200,
+            {
+                "data": {
+                    "nodes": [
+                        {
+                            "id": "PR_1",
+                            "mergeStateStatus": "CLEAN",
+                            "reviews": {
+                                "totalCount": 2,
+                                "nodes": [
+                                    {"state": "COMMENTED", "author": {"login": "bob"}},
+                                    {"state": "APPROVED", "author": {"login": "ann"}},
+                                ],
+                            },
+                            "reviewThreads": {
+                                "totalCount": 3,
+                                "nodes": [
+                                    {"isResolved": False},
+                                    {"isResolved": True},
+                                    {"isResolved": False},
+                                ],
+                            },
+                            "comments": {"totalCount": 1, "nodes": [{"author": None}]},
+                        },
+                        {
+                            "id": "PR_2",
+                            "mergeStateStatus": None,
+                            "reviews": {"totalCount": 101, "nodes": []},
+                            "reviewThreads": {"totalCount": 0, "nodes": []},
+                            "comments": {"totalCount": 0, "nodes": []},
+                        },
+                    ]
+                },
+                "errors": [{"message": "preview", "path": ["nodes", 1, "mergeStateStatus"]}],
+            },
+        )
+    )
+    out = gh.pull_details(["PR_1", "PR_2"], "acme/api")
+    assert log[0][3]["variables"] == {"ids": ["PR_1", "PR_2"]}
+    assert out["PR_1"] == {
+        "mergeable_state": "clean",
+        "reviews": [
+            {"user": {"login": "bob"}, "state": "COMMENTED"},
+            {"user": {"login": "ann"}, "state": "APPROVED"},
+        ],
+        "unresolved_threads": 2,
+        "issue_comment_authors": [None],
+        "details_truncated": False,
+    }
+    assert out["PR_2"]["mergeable_state"] == "unknown"
+    assert out["PR_2"]["details_truncated"] is True
+
+
+def test_token_key(monkeypatch):
+    monkeypatch.setenv("GITHUB_TOKEN_MY_ORG", "org-token")
+    monkeypatch.delenv("GITHUB_TOKEN_OTHER", raising=False)
+    assert gh.token_key("my-org/app") == "GITHUB_TOKEN_MY_ORG"
+    assert gh.token_key("other/app") == "default"
+    assert gh.token_key(None) == "default"
+
+
+def test_merge_rejects_unknown_method():
+    with pytest.raises(ValueError):
+        gh.merge_pull_request("acme/api", 9, "abc123", method="fast-forward")

@@ -1,4 +1,4 @@
-import { BarChart3, Circle, Rocket, Settings } from 'lucide-react'
+import { BarChart3, Circle, GitPullRequest, Rocket, Settings } from 'lucide-react'
 import { lazy, Suspense } from 'react'
 import { NavLink, Navigate, Route, Routes, useLocation } from 'react-router-dom'
 import { ThemeToggle } from '@/components/ThemeToggle'
@@ -7,6 +7,7 @@ import { cn } from '@/lib/utils'
 import DeployHistoryPage from '@/pages/DeployHistoryPage'
 import DeploysLayout from '@/pages/DeploysLayout'
 import DeploysPage from '@/pages/DeploysPage'
+import PrQueuePage from '@/pages/PrQueuePage'
 import ProjectsPage from '@/pages/ProjectsPage'
 import SettingsPage from '@/pages/SettingsPage'
 import TagsPage from '@/pages/TagsPage'
@@ -18,7 +19,7 @@ const MetricsPage = lazy(() => import('@/pages/MetricsPage'))
 type Head = 'red' | 'white' | 'black' | 'green' | 'blue'
 
 /** Tiamat's five chromatic heads; each area of the dashboard is one of them
- * (shown by the "Tiamat" skin). Green and blue are unclaimed for now. */
+ * (shown by the "Tiamat" skin). Blue is unclaimed for now. */
 const HEADS: Record<Head, { color: string; title: string }> = {
   red: { color: '#f0545a', title: 'the red head' },
   white: { color: '#e4e4ea', title: 'the white head' },
@@ -30,11 +31,12 @@ const HEADS: Record<Head, { color: string; title: string }> = {
 const nav: { to: string; label: string; icon: typeof Rocket; head: Head }[] = [
   { to: '/deploys', label: 'Deploys', icon: Rocket, head: 'red' },
   { to: '/metrics', label: 'Metrics', icon: BarChart3, head: 'white' },
+  { to: '/prs', label: 'PR Queue', icon: GitPullRequest, head: 'green' },
   { to: '/settings', label: 'Settings', icon: Settings, head: 'black' },
 ]
 
 /** Heads not tied to a feature yet (future integrations such as Jira). */
-const UNCLAIMED: Head[] = ['green', 'blue']
+const UNCLAIMED: Head[] = ['blue']
 
 export default function App() {
   const { skin } = useTheme()
@@ -105,6 +107,7 @@ export default function App() {
               </Suspense>
             }
           />
+          <Route path="/prs" element={<PrQueuePage />} />
           <Route path="/settings" element={<SettingsPage />}>
             <Route index element={<Navigate to="/settings/projects" replace />} />
             <Route path="projects" element={<ProjectsPage />} />

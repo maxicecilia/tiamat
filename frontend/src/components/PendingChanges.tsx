@@ -1,6 +1,8 @@
-import { useQuery } from '@tanstack/react-query'
-import { ExternalLink, GitPullRequest, Plus, RefreshCw, X } from 'lucide-react'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { CircleCheck, CircleDashed, CircleX, ExternalLink, GitMerge, GitPullRequest, Plus, RefreshCw, X } from 'lucide-react'
 import { type FormEvent, useState, useSyncExternalStore } from 'react'
+import { toast } from 'sonner'
+import { ConfirmDialog } from '@/components/ConfirmDialog'
 import { Button } from '@/components/ui/button'
 import {
   Dialog,
@@ -13,7 +15,7 @@ import {
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Skeleton } from '@/components/ui/skeleton'
-import { api, type PendingCheck, type Project } from '@/lib/api'
+import { api, type OpenPr, type PendingCheck, type Project } from '@/lib/api'
 import { timeAgo } from '@/lib/time'
 import { cn } from '@/lib/utils'
 
@@ -161,7 +163,9 @@ export function PendingChanges({ project, githubReady, onCreatePr }: Props) {
               </a>
             )}
             <span className="ml-auto">
-              {check.open_pr_url ? (
+              {check.open_pr ? (
+                <OpenPrActions project={project} pr={check.open_pr} />
+              ) : check.open_pr_url ? (
                 <a href={check.open_pr_url} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1 hover:underline">
                   PR open <ExternalLink className="size-3" aria-hidden />
                 </a>
@@ -206,6 +210,75 @@ export function PendingChanges({ project, githubReady, onCreatePr }: Props) {
         }}
       />
     </div>
+  )
+}
+
+/** Review state of the open PR, and a Merge button once it is approved. */
+function OpenPrActions({ project, pr }: { project: Project; pr: OpenPr }) {
+  const qc = useQueryClient()
+  const [confirmOpen, setConfirmOpen] = useState(false)
+  const merge = useMutation({
+    mutationFn: (sha: string) => api.mergePullRequest(project.id, pr.number, sha),
+    onSuccess: () => toast.success(`Merged PR #${pr.number}`, { description: project.repo }),
+    onError: (e) => toast.error(`Could not merge PR #${pr.number}`, { description: e.message }),
+    // Either way the pending commits and the PR's state changed (or need a fresh look).
+    onSettled: () => qc.invalidateQueries({ queryKey: ['pending', project.id] }),
+  })
+
+  const link = (
+    <a href={pr.url ?? undefined} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1 hover:underline">
+      PR #{pr.number} <ExternalLink className="size-3" aria-hidden />
+    </a>
+  )
+  if (pr.error !== null) {
+    return (
+      <span className="inline-flex items-center gap-2">
+        <span className="text-muted-foreground" title={pr.error}>
+          Review status unavailable
+        </span>
+        {link}
+      </span>
+    )
+  }
+
+  const review = pr.approved ? (
+    <span className="inline-flex items-center gap-1 text-emerald-600 dark:text-emerald-400" title={`Approved by ${pr.approved_by.join(', ')}`}>
+      <CircleCheck className="size-3.5" aria-hidden /> Approved
+    </span>
+  ) : pr.changes_requested_by.length ? (
+    <span className="inline-flex items-center gap-1 text-destructive" title={`Changes requested by ${pr.changes_requested_by.join(', ')}`}>
+      <CircleX className="size-3.5" aria-hidden /> Changes requested
+    </span>
+  ) : (
+    <span className="inline-flex items-center gap-1 text-muted-foreground">
+      <CircleDashed className="size-3.5" aria-hidden /> Awaiting review
+    </span>
+  )
+  const blocked = pr.draft ? 'Draft PRs cannot be merged' : !pr.approved ? 'Merging needs an approval' : null
+
+  return (
+    <span className="inline-flex items-center gap-3">
+      {pr.draft ? <span className="text-muted-foreground">Draft</span> : review}
+      {link}
+      <Button
+        size="xs"
+        variant={blocked ? 'outline' : 'default'}
+        disabled={!!blocked || merge.isPending}
+        title={blocked ?? 'Merge with a merge commit'}
+        onClick={() => setConfirmOpen(true)}
+      >
+        <GitMerge />
+        {merge.isPending ? 'Merging…' : 'Merge'}
+      </Button>
+      <ConfirmDialog
+        open={confirmOpen}
+        onOpenChange={setConfirmOpen}
+        title={`Merge PR #${pr.number}?`}
+        description={`${pr.head} → ${pr.base} in ${project.repo}, with a merge commit. Approved by ${pr.approved_by.join(', ')}.`}
+        confirmLabel="Merge"
+        onConfirm={() => merge.mutate(pr.head_sha)}
+      />
+    </span>
   )
 }
 

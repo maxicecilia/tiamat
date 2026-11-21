@@ -112,7 +112,7 @@ bump_command, releases_command = register_release_commands(
 run_command = register_actions_commands(cli, REPOSITORIES, REPOSITORIES_V2)
 
 # Register merge commands
-merge_command = register_merge_commands(cli, ALL_REPOSITORIES)
+merge_command, prstatus_command = register_merge_commands(cli, ALL_REPOSITORIES)
 
 # Register Slack commands
 send_command = register_slack_commands(cli)

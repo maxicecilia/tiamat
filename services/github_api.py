@@ -48,13 +48,14 @@ def _ref(branch: str) -> str:
     return quote(branch, safe="/")
 
 
-def _request(method: str, repo: str | None, path: str, **kwargs) -> requests.Response:
+def _request(
+    method: str, repo: str | None, path: str, extra_headers: dict | None = None, **kwargs
+) -> requests.Response:
     if not is_configured():
         raise GitHubError("GITHUB_TOKEN is not set")
+    headers = _get_headers(repo) | (extra_headers or {})
     try:
-        return requests.request(
-            method, _get_url(path), headers=_get_headers(repo), timeout=TIMEOUT, **kwargs
-        )
+        return requests.request(method, _get_url(path), headers=headers, timeout=TIMEOUT, **kwargs)
     except requests.ConnectTimeout as exc:
         # Never connected, so the request certainly did not reach GitHub.
         raise GitHubError(f"Could not reach GitHub: {exc}") from exc
@@ -79,10 +80,15 @@ def _get_json(repo: str | None, path: str, **params):
 _login_cache: dict[str, str | None] = {}
 
 
-def token_login(repo: str) -> str | None:
-    """GitHub login of the token used for `repo` (cached), or None if unavailable."""
+def token_key(repo: str | None) -> str:
+    """Which token `repo` uses: its org's env var when set, else "default" (GITHUB_TOKEN)."""
     var = org_token_var(repo)
-    key = var if var and os.getenv(var) else "default"
+    return var if var and os.getenv(var) else "default"
+
+
+def token_login(repo: str | None) -> str | None:
+    """GitHub login of the token used for `repo` (cached), or None if unavailable."""
+    key = token_key(repo)
     if key not in _login_cache:
         try:
             _login_cache[key] = _get_json(repo, "user").get("login")
@@ -215,10 +221,69 @@ def compare_branches(repo: str, base: str, head: str, max_commits: int = 50) -> 
     }
 
 
-def find_open_pull_request(repo: str, base: str, head: str) -> str | None:
+def open_pull_request(repo: str, base: str, head: str) -> dict | None:
     owner = repo.split("/")[0]
     prs = _get_json(repo, f"repos/{repo}/pulls", head=f"{owner}:{head}", base=base, state="open")
-    return prs[0]["html_url"] if prs else None
+    return prs[0] if prs else None
+
+
+def find_open_pull_request(repo: str, base: str, head: str) -> str | None:
+    pr = open_pull_request(repo, base, head)
+    return pr["html_url"] if pr else None
+
+
+def summarize_reviews(reviews: list[dict]) -> dict:
+    """Each reviewer's latest decisive review counts (like GitHub's own badge): approved
+    means at least one approval and nobody still requesting changes. Comments don't change
+    a reviewer's decision; a dismissed review clears it."""
+    latest: dict[str, str] = {}
+    for review in reviews:  # GitHub lists them oldest first
+        user = (review.get("user") or {}).get("login")
+        state = review.get("state")
+        if user and state in ("APPROVED", "CHANGES_REQUESTED", "DISMISSED"):
+            latest[user] = state
+    approved_by = sorted(u for u, s in latest.items() if s == "APPROVED")
+    changes_requested_by = sorted(u for u, s in latest.items() if s == "CHANGES_REQUESTED")
+    return {
+        "approved": bool(approved_by) and not changes_requested_by,
+        "approved_by": approved_by,
+        "changes_requested_by": changes_requested_by,
+    }
+
+
+def pull_request_status(repo: str, number: int) -> dict:
+    """A PR's state plus its review decision, for deciding whether it can be merged."""
+    pr = _get_json(repo, f"repos/{repo}/pulls/{number}")
+    reviews = _get_json(repo, f"repos/{repo}/pulls/{number}/reviews", per_page=100)
+    return {
+        "number": pr["number"],
+        "url": pr.get("html_url"),
+        "title": pr.get("title"),
+        "state": "merged" if pr.get("merged") else pr.get("state"),
+        "draft": bool(pr.get("draft")),
+        "base": (pr.get("base") or {}).get("ref"),
+        "head": (pr.get("head") or {}).get("ref"),
+        "head_sha": (pr.get("head") or {}).get("sha"),
+        # GitHub computes these lazily: None/"unknown" right after a push.
+        "mergeable": pr.get("mergeable"),
+        "mergeable_state": pr.get("mergeable_state"),
+        **summarize_reviews(reviews),
+    }
+
+
+MERGE_METHODS = ("merge", "squash", "rebase")
+
+
+def merge_pull_request(repo: str, number: int, sha: str, method: str = "merge") -> dict:
+    """Merge with `method` (merge, squash or rebase). `sha` must still be the PR's head,
+    so commits pushed after the approval was checked are not merged unseen."""
+    if method not in MERGE_METHODS:
+        raise ValueError(f"Unknown merge method: {method}")
+    payload = {"merge_method": method, "sha": sha}
+    response = _request("PUT", repo, f"repos/{repo}/pulls/{number}/merge", json=payload)
+    if response.status_code == 200:
+        return _json(response)
+    raise GitHubError(_error_message(response), response.status_code)
 
 
 def create_pull_request(repo: str, base: str, head: str) -> tuple[str, bool]:
@@ -262,3 +327,172 @@ def create_release(
     if response.status_code == 201:
         return _json(response)
     raise GitHubError(_error_message(response), response.status_code)
+
+
+# --- GraphQL (PR Queue) -----------------------------------------------------------------
+
+# Needed for `mergeStateStatus` on pull requests.
+MERGE_INFO_PREVIEW = "application/vnd.github.merge-info-preview+json"
+
+
+def graphql(query: str, variables: dict | None = None, repo: str | None = None) -> dict:
+    """Run a GraphQL query with `repo`'s token. Returns {"data", "errors"}: partial results
+    (some fields null, with errors) are allowed; no data at all raises."""
+    response = _request(
+        "POST",
+        repo,
+        "graphql",
+        extra_headers={"Accept": MERGE_INFO_PREVIEW},
+        json={"query": query, "variables": variables or {}},
+    )
+    if response.status_code != 200:
+        raise GitHubError(_error_message(response), response.status_code)
+    body = _json(response)
+    errors = body.get("errors") or []
+    if body.get("data") is None:
+        messages = "; ".join(e.get("message", "") for e in errors if isinstance(e, dict))
+        raise GitHubError(f"GraphQL: {messages or 'no data returned'}")
+    return {"data": body["data"], "errors": errors}
+
+
+def _author(node: dict | None) -> dict:
+    # A deleted ("ghost") user comes back as a null author.
+    node = node or {}
+    return {"login": node.get("login"), "bot": node.get("__typename") == "Bot"}
+
+
+def _error_for(errors: list, *path) -> str | None:
+    for error in errors:
+        if isinstance(error, dict) and tuple(error.get("path") or ())[: len(path)] == path:
+            return error.get("message")
+    return None
+
+
+_OPEN_PULLS_FIELDS = """
+    nameWithOwner mergeCommitAllowed squashMergeAllowed rebaseMergeAllowed
+    pullRequests(states: OPEN, first: 50, orderBy: {field: CREATED_AT, direction: DESC}) {
+      totalCount
+      nodes {
+        id number title url isDraft createdAt baseRefName headRefName headRefOid
+        reviewDecision author { login __typename }
+        comments(last: 20) { nodes { createdAt author { login __typename } } }
+        reviews(last: 20) { nodes { submittedAt author { login __typename } } }
+      }
+    }
+"""
+
+
+def _last_activity(pr: dict) -> dict | None:
+    """Newest comment or submitted review on `pr` by a human other than its author, as
+    {"login", "at", "kind"}; None when nobody else has said anything (among the last 20
+    of each). Bots (CI, coverage...) don't count as someone looking at the PR."""
+    owner = (pr.get("author") or {}).get("login")
+    latest = None
+    for kind, conn, when in (("comment", "comments", "createdAt"), ("review", "reviews", "submittedAt")):
+        for item in ((pr.get(conn) or {}).get("nodes")) or []:
+            who = (item or {}).get("author") or {}
+            at = item.get(when) if item else None
+            if not at or not who.get("login") or who["login"] == owner or who.get("__typename") == "Bot":
+                continue
+            if latest is None or at > latest["at"]:
+                latest = {"login": who["login"], "at": at, "kind": kind}
+    return latest
+
+
+def list_open_pulls(repos: list[str]) -> dict:
+    """Open PRs (newest 50) and allowed merge methods of `repos`, in one query. All repos
+    must share a token (see `token_key`). A repo that can't be read gets {"error"}."""
+    params, fields, variables = [], [], {}
+    for i, repo in enumerate(repos):
+        owner, name = repo.split("/", 1)
+        params.append(f"$o{i}: String!, $n{i}: String!")
+        fields.append(f"r{i}: repository(owner: $o{i}, name: $n{i}) {{{_OPEN_PULLS_FIELDS}}}")
+        variables |= {f"o{i}": owner, f"n{i}": name}
+    query = f"query({', '.join(params)}) {{ viewer {{ login }} {' '.join(fields)} }}"
+    result = graphql(query, variables, repos[0] if repos else None)
+    data, errors = result["data"], result["errors"]
+
+    out = {}
+    for i, repo in enumerate(repos):
+        node = data.get(f"r{i}")
+        if node is None:
+            out[repo] = {"error": _error_for(errors, f"r{i}") or "Repository not accessible"}
+            continue
+        prs = node.get("pullRequests") or {}
+        nodes = [n for n in prs.get("nodes") or [] if n]
+        out[repo] = {
+            "allowed": {
+                "merge": bool(node.get("mergeCommitAllowed")),
+                "squash": bool(node.get("squashMergeAllowed")),
+                "rebase": bool(node.get("rebaseMergeAllowed")),
+            },
+            "truncated": (prs.get("totalCount") or 0) > len(nodes),
+            "pulls": [
+                {
+                    "id": n["id"],
+                    "number": n["number"],
+                    "title": n.get("title"),
+                    "url": n.get("url"),
+                    "draft": bool(n.get("isDraft")),
+                    "created_at": n.get("createdAt"),
+                    "base": n.get("baseRefName"),
+                    "head": n.get("headRefName"),
+                    "head_sha": n.get("headRefOid"),
+                    "review_decision": (n.get("reviewDecision") or "").lower() or None,
+                    "author": _author(n.get("author")),
+                    "last_activity": _last_activity(n),
+                }
+                for n in nodes
+            ],
+        }
+    return {"viewer": (data.get("viewer") or {}).get("login"), "repos": out}
+
+
+_PULL_DETAILS_QUERY = """
+query($ids: [ID!]!) {
+  nodes(ids: $ids) {
+    ... on PullRequest {
+      id
+      mergeStateStatus
+      reviews(last: 100) { totalCount nodes { state author { login } } }
+      reviewThreads(last: 100) { totalCount nodes { isResolved } }
+      comments(last: 50) { totalCount nodes { author { login } } }
+    }
+  }
+}
+"""
+
+
+def pull_details(ids: list[str], repo: str) -> dict[str, dict]:
+    """Review state of PRs by node id (up to 100, all readable with `repo`'s token).
+    Reviews come back in REST shape, oldest first, ready for `summarize_reviews`."""
+    data = graphql(_PULL_DETAILS_QUERY, {"ids": ids}, repo)["data"]
+    out = {}
+    for node in data.get("nodes") or []:
+        if not node or not node.get("id"):
+            continue
+        reviews = node.get("reviews") or {}
+        threads = node.get("reviewThreads") or {}
+        comments = node.get("comments") or {}
+        review_nodes = [r for r in reviews.get("nodes") or [] if r]
+        thread_nodes = [t for t in threads.get("nodes") or [] if t]
+        comment_nodes = [c for c in comments.get("nodes") or [] if c]
+        out[node["id"]] = {
+            # Lazily computed by GitHub (and a field error when unavailable): "unknown".
+            "mergeable_state": (node.get("mergeStateStatus") or "unknown").lower(),
+            "reviews": [
+                {"user": {"login": (r.get("author") or {}).get("login")}, "state": r.get("state")}
+                for r in review_nodes
+            ],
+            "unresolved_threads": sum(1 for t in thread_nodes if not t.get("isResolved")),
+            "issue_comment_authors": [(c.get("author") or {}).get("login") for c in comment_nodes],
+            "details_truncated": any(
+                (conn.get("totalCount") or 0) > len(nodes)
+                for conn, nodes in (
+                    (reviews, review_nodes),
+                    (threads, thread_nodes),
+                    (comments, comment_nodes),
+                )
+            ),
+        }
+    return out

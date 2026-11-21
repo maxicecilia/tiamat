@@ -1,8 +1,45 @@
 export type Tag = { id: number; name: string; color: string | null }
 export type TagWithCount = Tag & { project_count: number }
-export type Team = { id: number; name: string }
+export type Team = { id: number; name: string; jira_projects: string[] }
 export type TeamWithCount = Team & { project_count: number }
 export type WorkflowVersion = 'v1' | 'v2'
+
+export type MergeMethod = 'merge' | 'squash' | 'rebase'
+export type QueuePr = {
+  project_id: number
+  project_name: string
+  repo: string
+  teams: string[]
+  number: number
+  title: string
+  url: string
+  author: { login: string; bot: boolean } | null
+  base: string
+  head: string
+  created_at: string
+  head_sha: string
+  mergeable_state: string | null
+  approved_by: string[]
+  changes_requested_by: string[]
+  unresolved_threads: number
+  details_truncated: boolean
+  release_flow: boolean
+  allowed_methods: MergeMethod[]
+  merge_disabled_reason: string | null
+  details_error: boolean
+  review_decision: 'approved' | 'changes_requested' | 'review_required' | null
+  /** Newest comment/review by a human other than the PR author; null = nobody yet. */
+  last_activity: { login: string; at: string; kind: 'comment' | 'review' } | null
+}
+export type PrQueue = {
+  fetched_at: string
+  me: string
+  pending: QueuePr[]
+  mine_commented: QueuePr[]
+  mine_approved: QueuePr[]
+  errors: { project_id: number; repo: string; error: string }[]
+  truncated: { project_id: number; repo: string }[]
+}
 
 export type Project = {
   id: number
@@ -102,6 +139,7 @@ export type SyncRun = {
     projects?: number
     added?: number
     lead_times?: number
+    updated?: number
     errors?: Record<string, string>
   }
 }
@@ -175,6 +213,35 @@ export type ReleaseRow = {
   tickets: string[]
 }
 
+export type BugSummary = {
+  created: number
+  resolved: number
+  discarded: number
+  net: number
+  created_per_day: number
+  resolved_per_day: number
+  open: number
+  median_days_to_resolve: number | null
+  resolutions: Record<string, number>
+}
+
+export type BugDay = { date: string; created: number; resolved: number; discarded: number; open: number }
+
+export type BugMetrics = {
+  days: number
+  team: string | null
+  start: string
+  end: string
+  jira_projects: string[]
+  issue_types: string[]
+  not_fixed_resolutions: string[]
+  synced_at: string | null
+  summary: BugSummary
+  daily: BugDay[]
+  teams: (BugSummary & { team: string; jira_projects: string[] })[]
+  by_project: (BugSummary & { project: string })[]
+}
+
 export type PendingCommit = {
   sha: string
   message: string
@@ -196,8 +263,28 @@ export type PendingCheck = {
   compare_url?: string | null
   commits: PendingCommit[]
   open_pr_url: string | null
+  open_pr: OpenPr | null
   error: string | null
 }
+
+export type PrStatus = {
+  number: number
+  url: string | null
+  title: string | null
+  state: 'open' | 'closed' | 'merged'
+  draft: boolean
+  base: string | null
+  head: string | null
+  head_sha: string
+  mergeable: boolean | null
+  mergeable_state: string | null
+  approved: boolean
+  approved_by: string[]
+  changes_requested_by: string[]
+}
+
+/** The open PR found by a pending check; `error` set when its reviews couldn't be read. */
+export type OpenPr = (PrStatus & { error: null }) | { number: number; url: string | null; error: string }
 
 export type PullRequestResult = {
   project_id: number
@@ -273,6 +360,8 @@ export const api = {
   teams: () => request<TeamWithCount[]>('/teams'),
   createTeam: (name: string) => request<Team>('/teams', json('POST', { name })),
   renameTeam: (id: number, name: string) => request<Team>(`/teams/${id}`, json('PATCH', { name })),
+  setTeamJiraProjects: (id: number, jira_projects: string[]) =>
+    request<Team>(`/teams/${id}`, json('PATCH', { jira_projects })),
   deleteTeam: (id: number) => request<void>(`/teams/${id}`, { method: 'DELETE' }),
 
   tags: () => request<TagWithCount[]>('/tags'),
@@ -289,7 +378,7 @@ export const api = {
     request<WorkflowPreset>(`/workflow-presets/${id}`, json('PATCH', data)),
   deletePreset: (id: number) => request<void>(`/workflow-presets/${id}`, { method: 'DELETE' }),
 
-  status: () => request<{ github: boolean; slack: boolean }>('/status'),
+  status: () => request<{ github: boolean; slack: boolean; jira: boolean }>('/status'),
   nextVersion: (projectId: number, target?: string | null) =>
     request<ReleasePlan>(
       `/projects/${projectId}/next-version${target ? `?target=${encodeURIComponent(target)}` : ''}`,
@@ -312,6 +401,14 @@ export const api = {
     targets: { project_id: number; base: string; head: string }[]
     notify_slack: boolean
   }) => request<PullRequestsResponse>('/pull-requests', json('POST', data)),
+  pullRequestStatus: (projectId: number, number: number) =>
+    request<PrStatus>(`/projects/${projectId}/pulls/${number}`),
+  mergePullRequest: (projectId: number, number: number, sha: string, method: MergeMethod = 'merge') =>
+    request<{ merged: boolean; sha: string | null; url: string | null; number: number }>(
+      `/projects/${projectId}/pulls/${number}/merge`,
+      json('POST', { sha, method }),
+    ),
+  prQueue: () => request<PrQueue>('/pr-queue'),
   deployOverview: () => request<DeployOverviewRow[]>('/deploys/overview'),
   deployments: (limit = 50, filters: { project_id?: number | null; environment?: string | null } = {}) => {
     const q = new URLSearchParams({ limit: String(limit) })
@@ -334,4 +431,10 @@ export const api = {
       `/releases?months=${months}&limit=${limit}${team ? `&team=${encodeURIComponent(team)}` : ''}`,
     ),
   latestReleaseSync: () => request<SyncRun | null>('/releases/sync/latest'),
+  bugs: (days: number, team: string | null) =>
+    request<BugMetrics>(`/bugs?days=${days}${team ? `&team=${encodeURIComponent(team)}` : ''}`),
+  bugsCsvUrl: (days: number, team: string | null) =>
+    `/api/bugs/daily.csv?days=${days}${team ? `&team=${encodeURIComponent(team)}` : ''}`,
+  syncBugs: (days = 365) => request<SyncRun>(`/bugs/sync?days=${days}`, { method: 'POST' }),
+  latestBugSync: () => request<SyncRun | null>('/bugs/sync/latest'),
 }

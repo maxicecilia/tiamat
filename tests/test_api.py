@@ -31,7 +31,12 @@ def test_seed_is_idempotent_and_keeps_edits(client):
     pid = _by_repo(client)["acme/api"]["id"]
     client.patch(f"/api/projects/{pid}", json={"teams": ["platform"]})
     with Session(engine) as s:
-        assert seed(s) == {"projects": 0, "workflow_presets": 0, "team_memberships": 0}
+        assert seed(s) == {
+            "projects": 0,
+            "workflow_presets": 0,
+            "team_memberships": 0,
+            "jira_projects": 0,
+        }
     assert [t["name"] for t in _by_repo(client)["acme/api"]["teams"]] == ["platform"]
 
 
