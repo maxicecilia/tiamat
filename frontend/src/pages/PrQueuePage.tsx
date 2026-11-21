@@ -1,13 +1,12 @@
 import { useQuery } from '@tanstack/react-query'
-import { ChevronDown, CircleCheck, CircleDashed, CircleX, ExternalLink, RefreshCw, TriangleAlert } from 'lucide-react'
-import { useEffect, useState } from 'react'
+import { ChevronDown, ChevronRight, CircleCheck, CircleDashed, CircleX, ExternalLink, MessageSquare, RefreshCw, TriangleAlert } from 'lucide-react'
+import { type ReactNode, useEffect, useState } from 'react'
+import { Avatar, AvatarStack } from '@/components/Avatar'
 import { MergePrDialog } from '@/components/MergePrDialog'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import { Skeleton } from '@/components/ui/skeleton'
-import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
 import { api, type QueuePr } from '@/lib/api'
 import { timeAgo } from '@/lib/time'
 import { cn } from '@/lib/utils'
@@ -182,17 +181,25 @@ export default function PrQueuePage() {
         <Skeleton className="h-48 w-full" />
       ) : data ? (
         <>
-          <Section title="Pending PRs" description="Open PRs from other people, waiting for review." rows={data.pending.filter(keepPending)} decision />
           <Section
-            title="Mine with pending comments"
-            description="Your PRs that are not approved and have changes requested or unresolved feedback."
-            rows={data.mine_commented.filter(keep)}
-          />
-          <Section
+            id="mine_approved"
             title="Mine approved"
             description="Your approved PRs, ready to merge."
             rows={data.mine_approved.filter(keep)}
             merge
+          />
+          <Section
+            id="mine_commented"
+            title="Mine pending"
+            description="Your PRs that are not approved and have changes requested or unresolved feedback."
+            rows={data.mine_commented.filter(keep)}
+          />
+          <Section
+            id="pending"
+            title="Pending"
+            description="Open PRs from other people, waiting for review."
+            rows={data.pending.filter(keepPending)}
+            decision
           />
         </>
       ) : null}
@@ -200,124 +207,185 @@ export default function PrQueuePage() {
   )
 }
 
-function Section({ title, description, rows, merge = false, decision = false }: { title: string; description: string; rows: QueuePr[]; merge?: boolean; decision?: boolean }) {
+const COLLAPSED_KEY = 'tiamat.prQueue.collapsed'
+
+function Section({ id, title, description, rows, merge = false, decision = false }: { id: string; title: string; description: string; rows: QueuePr[]; merge?: boolean; decision?: boolean }) {
+  const [open, setOpen] = useState(() => !loadCollapsed().includes(id))
+  // An empty section starts collapsed; opening it then only lasts until it has PRs again.
+  const [peekEmpty, setPeekEmpty] = useState(false)
+  const empty = rows.length === 0
+  const shown = empty ? peekEmpty : open
+  const toggle = () => {
+    if (empty) return setPeekEmpty(!peekEmpty)
+    const rest = loadCollapsed().filter((k) => k !== id)
+    localStorage.setItem(COLLAPSED_KEY, JSON.stringify(open ? [...rest, id] : rest))
+    setOpen(!open)
+  }
   return (
-    <Card>
-      <CardHeader>
-        <CardTitle>
-          {title} <span className="text-sm font-normal text-muted-foreground">({rows.length})</span>
-        </CardTitle>
-        <CardDescription>{description}</CardDescription>
-      </CardHeader>
-      <CardContent>
-        {rows.length === 0 ? (
-          <p className="text-sm text-muted-foreground">Nothing here.</p>
+    <section className="flex flex-col gap-3">
+      <button aria-expanded={shown} onClick={toggle} className="group flex items-start gap-1.5 text-left">
+        {shown ? (
+          <ChevronDown className="mt-1 size-4 shrink-0 text-muted-foreground" aria-hidden />
         ) : (
-          <Table>
-            <TableHeader>
-              <TableRow>
-                <TableHead>Project</TableHead>
-                <TableHead>PR</TableHead>
-                <TableHead>Author</TableHead>
-                <TableHead>Branches</TableHead>
-                <TableHead>Last activity</TableHead>
-                <TableHead>Review</TableHead>
-                {merge && <TableHead />}
-              </TableRow>
-            </TableHeader>
-            <TableBody>
-              {rows.map((pr) => (
-                <TableRow key={`${pr.project_id}-${pr.number}`}>
-                  <TableCell>{pr.project_name}</TableCell>
-                  <TableCell className="w-full min-w-48 max-w-0">
-                    <a
-                      href={pr.url}
-                      target="_blank"
-                      rel="noreferrer"
-                      title={`#${pr.number} ${pr.title}`}
-                      className="flex items-center gap-1 hover:underline"
-                    >
-                      <span className="min-w-0 truncate">
-                        #{pr.number} {pr.title}
-                      </span>
-                      <ExternalLink className="size-3 shrink-0" aria-hidden />
-                    </a>
-                  </TableCell>
-                  <TableCell>
-                    <div className="max-w-36 leading-tight">
-                      <div className="truncate" title={pr.author?.login ?? undefined}>
-                        {pr.author?.login ?? 'unknown'}
-                      </div>
-                      <div className="text-xs text-muted-foreground">opened {timeAgo(pr.created_at)}</div>
-                    </div>
-                  </TableCell>
-                  <TableCell className="text-xs text-muted-foreground">
-                    <div className="max-w-40 truncate" title={`${pr.base} ← ${pr.head}`}>
-                      {pr.base} ← {pr.head}
-                    </div>
-                  </TableCell>
-                  <TableCell className="text-xs">
-                    {pr.last_activity ? (
-                      <div
-                        className="max-w-28 leading-tight"
-                        title={`${pr.last_activity.kind === 'review' ? 'Review' : 'Comment'} by ${pr.last_activity.login}`}
-                      >
-                        <div className="truncate">{pr.last_activity.login}</div>
-                        <div className="text-muted-foreground">{timeAgo(pr.last_activity.at)}</div>
-                      </div>
-                    ) : (
-                      <span className="text-amber-600 dark:text-amber-400">None yet</span>
-                    )}
-                  </TableCell>
-                  <TableCell>
-                    {decision ? <DecisionStatus pr={pr} /> : <ReviewStatus pr={pr} showThreads={merge} />}
-                  </TableCell>
-                  {merge && (
-                    <TableCell className="text-right">
-                      <MergePrDialog pr={pr} />
-                    </TableCell>
-                  )}
-                </TableRow>
-              ))}
-            </TableBody>
-          </Table>
+          <ChevronRight className="mt-1 size-4 shrink-0 text-muted-foreground" aria-hidden />
         )}
-      </CardContent>
-    </Card>
+        <span>
+          <span className="block text-base font-semibold group-hover:underline">
+            {title} <span className="text-sm font-normal text-muted-foreground">({rows.length})</span>
+          </span>
+          <span className="block text-sm text-muted-foreground">{description}</span>
+        </span>
+      </button>
+      {shown &&
+        (empty ? (
+          <p className="rounded-xl border border-dashed p-4 text-sm text-muted-foreground">Nothing here.</p>
+        ) : (
+          rows.map((pr) => <PrCard key={`${pr.project_id}-${pr.number}`} pr={pr} merge={merge} decision={decision} />)
+        ))}
+    </section>
   )
 }
 
-function ReviewStatus({ pr, showThreads }: { pr: QueuePr; showThreads: boolean }) {
-  const threads =
-    showThreads && pr.unresolved_threads > 0 ? (
-      <Badge variant="outline">
-        {pr.unresolved_threads} open thread{pr.unresolved_threads === 1 ? '' : 's'}
-      </Badge>
-    ) : null
-  if (pr.details_error) return <Badge variant="outline">Details unavailable</Badge>
+/** Section ids the user collapsed; remembered across visits. */
+function loadCollapsed(): string[] {
+  try {
+    const saved = JSON.parse(localStorage.getItem(COLLAPSED_KEY) ?? '[]')
+    return Array.isArray(saved) ? saved.filter((k): k is string => typeof k === 'string') : []
+  } catch {
+    return []
+  }
+}
+
+/** One PR as a conversation: who opened it, who reviewed it, and the newest comment or review. */
+function PrCard({ pr, merge, decision }: { pr: QueuePr; merge: boolean; decision: boolean }) {
+  const author = pr.author?.login ?? 'unknown'
+  return (
+    <div className="rounded-xl border bg-card p-4 text-card-foreground shadow-xs">
+      <div className="flex items-start gap-3">
+        <Avatar login={author} size={32} />
+        <div className="min-w-0 flex-1">
+          <a href={pr.url} target="_blank" rel="noreferrer" className="font-semibold hover:underline">
+            {pr.title} <span className="font-normal text-muted-foreground">#{pr.number}</span>
+          </a>
+          <p className="mt-0.5 text-xs text-muted-foreground">
+            {/* --primary follows the skin: the green head in Tiamat, the accent in the others. */}
+            <span className="mr-1.5 rounded-md bg-primary/15 px-1.5 py-0.5 font-semibold text-primary">{pr.project_name}</span>
+            {pr.release_flow && (
+              <Badge variant="outline" className="mr-1.5 border-violet-300 text-violet-700 dark:border-violet-800 dark:text-violet-300">
+                release flow
+              </Badge>
+            )}
+            {author}
+            {pr.author?.bot && ' (bot)'} wants to merge <code className="font-mono">{pr.head}</code> into{' '}
+            <code className="font-mono">{pr.base}</code> · opened {timeAgo(pr.created_at)}
+          </p>
+        </div>
+        <div className="shrink-0 rounded-full bg-muted/60 px-2.5 py-0.5 text-xs">
+          {decision ? <DecisionStatus pr={pr} /> : <ReviewStatus pr={pr} />}
+        </div>
+      </div>
+
+      {/* Reviewers and threads are only fetched for your own PRs; others show the decision pill alone. */}
+      {!decision && (
+        <div className="mt-3 flex flex-wrap gap-x-8 gap-y-3 border-t border-dashed pt-3 text-xs">
+          <People label="Approved" logins={pr.approved_by} className="text-emerald-600 dark:text-emerald-400" />
+          <People label="Changes requested" logins={pr.changes_requested_by} className="text-destructive" />
+          <Group label="Open threads">
+            {pr.unresolved_threads > 0 ? (
+              <span className="inline-flex items-center gap-1">
+                <MessageSquare className="size-3.5" aria-hidden /> {pr.unresolved_threads}
+              </span>
+            ) : (
+              <span className="text-muted-foreground">none</span>
+            )}
+          </Group>
+        </div>
+      )}
+
+      <div
+        className={cn(
+          'mt-3 flex items-center gap-2 rounded-lg px-3 py-2 text-xs',
+          pr.last_activity ? 'bg-muted/60' : 'bg-amber-500/10 text-amber-700 dark:text-amber-300',
+        )}
+      >
+        {pr.last_activity ? (
+          <>
+            <Avatar login={pr.last_activity.login} size={18} />
+            <span>
+              <span className="font-semibold">{pr.last_activity.login}</span>{' '}
+              {pr.last_activity.kind === 'review' ? 'left a review' : 'commented'}
+            </span>
+            <span className="text-muted-foreground">{timeAgo(pr.last_activity.at)}</span>
+          </>
+        ) : (
+          <>
+            <CircleDashed className="size-3.5" aria-hidden />
+            <span>Nobody other than the author has commented or reviewed yet</span>
+          </>
+        )}
+        <span className="ml-auto flex items-center gap-2">
+          {pr.details_error && <Badge variant="outline">Details unavailable</Badge>}
+          {merge ? (
+            <MergePrDialog pr={pr} />
+          ) : (
+            <a
+              href={pr.url}
+              target="_blank"
+              rel="noreferrer"
+              className="inline-flex items-center gap-1 text-muted-foreground hover:text-foreground hover:underline"
+            >
+              View on GitHub <ExternalLink className="size-3" aria-hidden />
+            </a>
+          )}
+        </span>
+      </div>
+    </div>
+  )
+}
+
+function Group({ label, children }: { label: string; children: ReactNode }) {
+  return (
+    <div className="flex flex-col gap-1">
+      <span className="text-[11px] tracking-wide text-muted-foreground uppercase">{label}</span>
+      <span className="flex min-h-5 flex-wrap items-center gap-1.5">{children}</span>
+    </div>
+  )
+}
+
+function People({ label, logins, className }: { label: string; logins: string[]; className: string }) {
+  return (
+    <Group label={label}>
+      {logins.length ? (
+        <>
+          <AvatarStack logins={logins} />
+          <span className={cn('font-medium', className)}>{logins.join(', ')}</span>
+        </>
+      ) : (
+        <span className="text-muted-foreground">—</span>
+      )}
+    </Group>
+  )
+}
+
+/** Details unavailable is shown in the activity bar, so the pill only says where review stands. */
+function ReviewStatus({ pr }: { pr: QueuePr }) {
   if (pr.changes_requested_by.length > 0) {
     return (
-      <span className="inline-flex items-center gap-1 text-destructive" title={`Changes requested by ${pr.changes_requested_by.join(', ')}`}>
+      <span className="inline-flex items-center gap-1 text-destructive">
         <CircleX className="size-3.5" aria-hidden /> Changes requested
       </span>
     )
   }
   if (pr.approved_by.length > 0) {
     return (
-      <span className="inline-flex items-center gap-2">
-        <span className="inline-flex items-center gap-1 text-emerald-600 dark:text-emerald-400" title={`Approved by ${pr.approved_by.join(', ')}`}>
-          <CircleCheck className="size-3.5" aria-hidden /> Approved
-        </span>
-        {threads}
+      <span className="inline-flex items-center gap-1 text-emerald-600 dark:text-emerald-400">
+        <CircleCheck className="size-3.5" aria-hidden /> Approved
       </span>
     )
   }
   return (
-    <span className="inline-flex items-center gap-2">
-      <span className="inline-flex items-center gap-1 text-muted-foreground">
-        <CircleDashed className="size-3.5" aria-hidden />
-        {pr.unresolved_threads > 0 ? `${pr.unresolved_threads} unresolved` : 'Awaiting review'}
-      </span>
+    <span className="inline-flex items-center gap-1 text-muted-foreground">
+      <CircleDashed className="size-3.5" aria-hidden /> Awaiting review
     </span>
   )
 }

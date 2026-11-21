@@ -29,9 +29,9 @@ const HEADS: Record<Head, { color: string; title: string }> = {
 }
 
 const nav: { to: string; label: string; icon: typeof Rocket; head: Head }[] = [
+  { to: '/prs', label: 'PR Queue', icon: GitPullRequest, head: 'green' },
   { to: '/deploys', label: 'Deploys', icon: Rocket, head: 'red' },
   { to: '/metrics', label: 'Metrics', icon: BarChart3, head: 'white' },
-  { to: '/prs', label: 'PR Queue', icon: GitPullRequest, head: 'green' },
   { to: '/settings', label: 'Settings', icon: Settings, head: 'black' },
 ]
 
@@ -93,7 +93,7 @@ export default function App() {
       </aside>
       <main className="min-w-0 flex-1 p-8">
         <Routes>
-          <Route path="/" element={<Navigate to="/deploys" replace />} />
+          <Route path="/" element={<Navigate to="/prs" replace />} />
           <Route path="/deploys" element={<DeploysLayout />}>
             <Route index element={<DeploysPage />} />
             <Route path="history" element={<DeployHistoryPage />} />
@@ -119,7 +119,7 @@ export default function App() {
           <Route path="/projects" element={<Navigate to="/settings/projects" replace />} />
           <Route path="/workflows" element={<Navigate to="/settings/workflows" replace />} />
           <Route path="/tags" element={<Navigate to="/settings/teams" replace />} />
-          <Route path="*" element={<Navigate to="/deploys" replace />} />
+          <Route path="*" element={<Navigate to="/prs" replace />} />
         </Routes>
       </main>
     </div>
