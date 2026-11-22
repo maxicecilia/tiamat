@@ -184,12 +184,17 @@ export type MonthlyMetric = {
 
 export type Metrics = {
   months: number
+  offset: number
   team: string | null
   window_start: string
+  /** First instant after the window (start of the month after it). */
+  window_end: string
   generated_at: string
   projects: number
   summary: MetricSummary & { deploys_last_30_days: number; tickets_last_30_days: number }
   monthly: MonthlyMetric[]
+  /** Per team (only when not filtered by team); a project in several teams counts for each. */
+  monthly_by_team: Record<string, MonthlyMetric[]>
   teams: (MetricSummary & { team: string; projects: number })[]
   by_project: (MetricSummary & {
     project_id: number
@@ -238,6 +243,7 @@ export type BugMetrics = {
   synced_at: string | null
   summary: BugSummary
   daily: BugDay[]
+  daily_by_team: Record<string, BugDay[]>
   teams: (BugSummary & { team: string; jira_projects: string[] })[]
   by_project: (BugSummary & { project: string })[]
 }
@@ -424,17 +430,15 @@ export const api = {
     request<Deployment>(`/deployments/${id}/refresh`, { method: 'POST' }),
   syncReleases: (months = 6) =>
     request<SyncRun>(`/releases/sync?months=${months}`, { method: 'POST' }),
-  metrics: (months: number, team: string | null) =>
-    request<Metrics>(`/metrics?months=${months}${team ? `&team=${encodeURIComponent(team)}` : ''}`),
+  metrics: (months: number, offset = 0) => request<Metrics>(`/metrics?months=${months}&offset=${offset}`),
   releases: (months: number, team: string | null, limit = 50) =>
     request<ReleaseRow[]>(
       `/releases?months=${months}&limit=${limit}${team ? `&team=${encodeURIComponent(team)}` : ''}`,
     ),
   latestReleaseSync: () => request<SyncRun | null>('/releases/sync/latest'),
-  bugs: (days: number, team: string | null) =>
-    request<BugMetrics>(`/bugs?days=${days}${team ? `&team=${encodeURIComponent(team)}` : ''}`),
-  bugsCsvUrl: (days: number, team: string | null) =>
-    `/api/bugs/daily.csv?days=${days}${team ? `&team=${encodeURIComponent(team)}` : ''}`,
+  /** Calendar window in UTC days, `YYYY-MM-DD`; the server caps `end` at today. */
+  bugs: (start: string, end: string) => request<BugMetrics>(`/bugs?start=${start}&end=${end}`),
+  bugsCsvUrl: (start: string, end: string) => `/api/bugs/daily.csv?start=${start}&end=${end}`,
   syncBugs: (days = 365) => request<SyncRun>(`/bugs/sync?days=${days}`, { method: 'POST' }),
   latestBugSync: () => request<SyncRun | null>('/bugs/sync/latest'),
 }

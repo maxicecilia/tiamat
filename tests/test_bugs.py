@@ -245,3 +245,15 @@ def test_sync_endpoint_needs_jira_config(client, monkeypatch):
     monkeypatch.delenv("JIRA_TOKEN", raising=False)
     assert client.post("/api/bugs/sync").status_code == 503
     assert client.get("/api/status").json()["jira"] is False
+
+
+def test_bug_calendar_window_and_daily_by_team(jira, client):
+    with Session(engine) as s:
+        bugs.sync_bugs(s, days=30)
+    # The end is capped at today (Nov 20).
+    data = client.get("/api/bugs", params={"start": "2026-11-19", "end": "2026-11-30"}).json()
+    assert (data["start"], data["end"], data["days"]) == ("2026-11-19", "2026-11-20", 2)
+    assert [d["created"] for d in data["daily"]] == [3, 0]
+    by_team = data["daily_by_team"]
+    assert [d["created"] for d in by_team["ml"]] == [1, 0]
+    assert [d["date"] for d in by_team["fnd"]] == ["2026-11-19", "2026-11-20"]

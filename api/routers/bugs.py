@@ -1,5 +1,6 @@
 import csv
 import io
+from datetime import date
 
 from fastapi import APIRouter, BackgroundTasks, HTTPException, Query
 from fastapi.responses import Response
@@ -25,9 +26,13 @@ def get_bugs(
     session: SessionDep,
     days: int = Query(90, ge=1, le=365),
     team: str | None = None,
+    start: date | None = None,
+    end: date | None = None,
 ):
-    """Created vs resolved bugs per day, with totals per team and Jira project."""
-    return bugs.compute(session, days, _team(team))
+    """Created vs resolved bugs per day, with totals per team and Jira project.
+
+    `start`/`end` (UTC days, end capped at today) pick a calendar window instead of `days`."""
+    return bugs.compute(session, days, _team(team), start, end)
 
 
 @router.get("/daily.csv")
@@ -35,6 +40,8 @@ def daily_csv(
     session: SessionDep,
     days: int = Query(90, ge=1, le=365),
     team: str | None = None,
+    start: date | None = None,
+    end: date | None = None,
 ):
     """One row per day and team (or "all"): date, team, created, resolved, discarded, open."""
     team = _team(team)
@@ -43,7 +50,7 @@ def daily_csv(
     writer = csv.writer(out)
     writer.writerow(["date", "team", "created", "resolved", "discarded", "open"])
     for name in teams:
-        for row in bugs.compute(session, days, name)["daily"]:
+        for row in bugs.compute(session, days, name, start, end)["daily"]:
             writer.writerow(
                 [row["date"], name or "all"]
                 + [row[k] for k in ("created", "resolved", "discarded", "open")]

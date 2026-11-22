@@ -138,8 +138,25 @@
   --viz-muted: #898781;
   --viz-critical: #d03b3b;
   --viz-good: #0ca30c;
+  /* Categorical slots for teams, fixed order (validated: light and dark). */
+  --viz-cat-1: #2a78d6;
+  --viz-cat-2: #eb6834;
+  --viz-cat-3: #1baf7a;
+  --viz-cat-4: #eda100;
+  --viz-cat-5: #e87ba4;
+  --viz-cat-6: #008300;
+  --viz-cat-7: #6250d6;
+  --viz-cat-8: #e34948;
 }
 .dark {
+  --viz-cat-1: #3987e5;
+  --viz-cat-2: #d95926;
+  --viz-cat-3: #199e70;
+  --viz-cat-4: #c98500;
+  --viz-cat-5: #d55181;
+  --viz-cat-6: #0ca30c;
+  --viz-cat-7: #9085e9;
+  --viz-cat-8: #e66767;
   --viz-series-1: #3987e5;
   --viz-grid: #2c2c2a;
   --viz-axis: #383835;

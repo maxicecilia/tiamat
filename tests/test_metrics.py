@@ -115,3 +115,21 @@ def test_empty_metrics(client, monkeypatch):
     assert m["summary"]["deploys"] == 0
     assert m["summary"]["change_failure_rate"] is None
     assert len(m["monthly"]) == 6
+
+
+def test_offset_picks_a_complete_past_month(client, releases):
+    # "Last month" on Nov 18 is all of October: nothing partial, nothing from November.
+    m = client.get("/api/metrics", params={"months": 1, "offset": 1}).json()
+    assert [row["month"] for row in m["monthly"]] == ["2026-10"]
+    assert m["monthly"][0]["partial"] is False
+    assert m["elapsed_months"] == 1.0
+    assert m["summary"]["deploys"] == 1
+    assert m["window_end"].startswith("2026-11-01")
+
+
+def test_monthly_by_team(client, releases):
+    m = client.get("/api/metrics", params={"months": 3}).json()
+    by_team = m["monthly_by_team"]
+    assert [r["deploys"] for r in by_team["fnd"]] == [1, 1, 2]  # Sep, Oct, Nov
+    assert [r["deploys"] for r in by_team["beta"]] == [0, 1, 0]
+    assert client.get("/api/metrics", params={"team": "fnd"}).json()["monthly_by_team"] == {}
