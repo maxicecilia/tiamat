@@ -275,19 +275,34 @@ def _issues(session: Session, keys: list[str]) -> list[JiraIssue]:
     )
 
 
-def compute(session: Session, days: int = 90, team: str | None = None) -> dict:
+def compute(
+    session: Session,
+    days: int = 90,
+    team: str | None = None,
+    start: date | None = None,
+    end: date | None = None,
+) -> dict:
+    """Bugs in the last `days` days, or in [start, end] (calendar days, end capped at today)."""
     now = utcnow()
-    end = _day(now)
-    start = end - timedelta(days=days - 1)
+    today = _day(now)
+    if start:
+        end = min(end or today, today)
+        start = min(start, end)
+        days = (end - start).days + 1
+    else:
+        end = today
+        start = end - timedelta(days=days - 1)
     mapping = team_projects(session)
     keys = mapping.get(team, []) if team else sorted({k for ks in mapping.values() for k in ks})
     issues = _issues(session, keys)
 
     by_team = []
+    daily_by_team = {}
     if not team:
         for name, team_keys in sorted(mapping.items()):
             mine = [i for i in issues if i.project_key in team_keys]
             by_team.append({"team": name, "jira_projects": team_keys} | _summary(mine, start, end))
+            daily_by_team[name] = daily_rows(mine, start, end)
     by_project = [
         {"project": key} | _summary([i for i in issues if i.project_key == key], start, end)
         for key in keys
@@ -305,6 +320,7 @@ def compute(session: Session, days: int = 90, team: str | None = None) -> dict:
         "generated_at": now,
         "summary": _summary(issues, start, end),
         "daily": daily_rows(issues, start, end),
+        "daily_by_team": daily_by_team,
         "teams": by_team,
         "by_project": by_project,
     }

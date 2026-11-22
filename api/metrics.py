@@ -18,9 +18,12 @@ from api.models import Project, Release, utcnow
 from api.releases import release_time, sort_key
 
 
-def month_starts(months: int, now: datetime) -> list[datetime]:
-    """First instant of each of the last `months` calendar months, oldest first."""
+def month_starts(months: int, now: datetime, offset: int = 0) -> list[datetime]:
+    """First instant of each of `months` calendar months, oldest first, ending `offset`
+    months before the current one (offset 0 includes the current, partial month)."""
     year, month = now.year, now.month
+    for _ in range(offset):
+        year, month = (year - 1, 12) if month == 1 else (year, month - 1)
     starts = []
     for _ in range(months):
         starts.append(datetime(year, month, 1, tzinfo=UTC))
@@ -28,10 +31,16 @@ def month_starts(months: int, now: datetime) -> list[datetime]:
     return starts[::-1]
 
 
+def next_month(start: datetime) -> datetime:
+    return datetime(start.year + (start.month == 12), start.month % 12 + 1, 1, tzinfo=UTC)
+
+
 def elapsed_months(starts: list[datetime], now: datetime) -> float:
     """Months actually covered: the full months plus the elapsed part of the current one."""
     current = starts[-1]
-    nxt = datetime(current.year + (current.month == 12), current.month % 12 + 1, 1, tzinfo=UTC)
+    nxt = next_month(current)
+    if now >= nxt:  # the window ended before this month: every month is complete
+        return float(len(starts))
     return (len(starts) - 1) + (now - current) / (nxt - current)
 
 
@@ -53,10 +62,34 @@ def summarize(releases: list[Release], months: float) -> dict:
     }
 
 
-def compute(session: Session, months: int = 6, team: str | None = None) -> dict:
+MONTHLY_KEYS = (
+    "deploys",
+    "tickets",
+    "failures",
+    "change_failure_rate",
+    "avg_lead_time_days",
+    "median_lead_time_days",
+)
+
+
+def monthly_rows(releases: list[Release], starts: list[datetime], now: datetime) -> list[dict]:
+    rows = []
+    for start in starts:
+        end = next_month(start)
+        bucket = [r for r in releases if start <= release_time(r) < end]
+        row = summarize(bucket, 1)
+        rows.append(
+            {"month": start.strftime("%Y-%m"), "partial": end > now}
+            | {k: row[k] for k in MONTHLY_KEYS}
+        )
+    return rows
+
+
+def compute(session: Session, months: int = 6, team: str | None = None, offset: int = 0) -> dict:
+    """Metrics for `months` calendar months ending `offset` months ago (0 = up to now)."""
     now = utcnow()
-    starts = month_starts(months, now)
-    window_start = starts[0]
+    starts = month_starts(months, now, offset)
+    window_start, window_end = starts[0], next_month(starts[-1])
 
     projects = session.exec(select(Project).where(Project.archived.is_(False))).all()
     teams_of = {p.id: sorted(t.name for t in p.teams) for p in projects}
@@ -68,38 +101,11 @@ def compute(session: Session, months: int = 6, team: str | None = None) -> dict:
         [
             r
             for r in session.exec(select(Release).where(Release.project_id.in_(ids))).all()
-            if release_time(r) >= window_start
+            if window_start <= release_time(r) < window_end
         ]
         if ids
         else []
     )
-
-    def in_month(r: Release, i: int) -> bool:
-        end = starts[i + 1] if i + 1 < len(starts) else None
-        t = release_time(r)
-        return t >= starts[i] and (end is None or t < end)
-
-    monthly = []
-    for i, start in enumerate(starts):
-        bucket = [r for r in releases if in_month(r, i)]
-        row = summarize(bucket, 1)
-        monthly.append(
-            {
-                "month": start.strftime("%Y-%m"),
-                "partial": i == len(starts) - 1,
-                **{
-                    k: row[k]
-                    for k in (
-                        "deploys",
-                        "tickets",
-                        "failures",
-                        "change_failure_rate",
-                        "avg_lead_time_days",
-                        "median_lead_time_days",
-                    )
-                },
-            }
-        )
 
     span = elapsed_months(starts, now)
     last_30 = [r for r in releases if release_time(r) >= now - timedelta(days=30)]
@@ -123,22 +129,28 @@ def compute(session: Session, months: int = 6, team: str | None = None) -> dict:
         )
 
     by_team = []
+    monthly_by_team = {}
     if not team:
         names = sorted({t for ts in teams_of.values() for t in ts})
         for name in names:
             member_ids = {pid for pid, ts in teams_of.items() if name in ts}
             mine = [r for r in releases if r.project_id in member_ids]
             by_team.append({"team": name, "projects": len(member_ids)} | summarize(mine, span))
+            monthly_by_team[name] = monthly_rows(mine, starts, now)
 
     return {
         "months": months,
+        "offset": offset,
         "team": team,
         "window_start": window_start,
+        "window_end": window_end,
         "elapsed_months": round(span, 2),
         "generated_at": now,
         "projects": len(projects),
         "summary": summary,
-        "monthly": monthly,
+        "monthly": monthly_rows(releases, starts, now),
+        # A project in several teams counts toward each of them.
+        "monthly_by_team": monthly_by_team,
         "teams": by_team,
         "by_project": by_project,
     }

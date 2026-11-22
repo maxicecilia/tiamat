@@ -12,8 +12,9 @@ def get_metrics(
     session: SessionDep,
     months: int = Query(6, ge=1, le=24),
     team: str | None = None,
+    offset: int = Query(0, ge=0, le=24, description="Whole months to skip back; 1 = last calendar month"),
 ):
-    return metrics.compute(session, months, normalize(team) if team and team.strip() else None)
+    return metrics.compute(session, months, normalize(team) if team and team.strip() else None, offset)
 
 
 @router.get("/releases")

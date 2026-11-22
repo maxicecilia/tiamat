@@ -1,27 +1,16 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Download, RefreshCw } from 'lucide-react'
-import { useEffect, useRef, useState } from 'react'
-import {
-  CartesianGrid,
-  Legend,
-  Line,
-  LineChart,
-  ResponsiveContainer,
-  Tooltip,
-  XAxis,
-  YAxis,
-} from 'recharts'
+import { useEffect, useRef } from 'react'
 import { toast } from 'sonner'
 import { Button, buttonVariants } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Skeleton } from '@/components/ui/skeleton'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
-import { api, type BugDay, type BugSummary } from '@/lib/api'
+import { TeamChart, type TeamPoint } from '@/components/charts/TeamChart'
+import { api, type BugMetrics, type BugSummary } from '@/lib/api'
 import { formatDateTime, timeAgo } from '@/lib/time'
 import { cn } from '@/lib/utils'
 
-const RANGES = [30, 90, 180] as const
-const tick = { fill: 'var(--viz-muted)', fontSize: 11 }
 const dayLabel = (d: string, long = false) =>
   new Date(`${d}T00:00:00Z`).toLocaleDateString(undefined, {
     month: 'short',
@@ -63,9 +52,8 @@ function useBugSync() {
 }
 
 /** Created vs resolved Jira bugs per day for the selected team (or all teams). */
-export function BugsSection({ team, jiraConfigured }: { team: string | null; jiraConfigured: boolean | undefined }) {
-  const [days, setDays] = useState<number>(90)
-  const bugs = useQuery({ queryKey: ['bugs', days, team], queryFn: () => api.bugs(days, team) })
+export function BugsSection({ start, end, jiraConfigured }: { start: string; end: string; jiraConfigured: boolean | undefined }) {
+  const bugs = useQuery({ queryKey: ['bugs', start, end], queryFn: () => api.bugs(start, end) })
   const sync = useBugSync()
   const b = bugs.data
   const s = b?.summary
@@ -77,31 +65,16 @@ export function BugsSection({ team, jiraConfigured }: { team: string | null; jir
           <h2 id="bugs-heading" className="text-lg font-semibold">Bugs: created vs resolved</h2>
           <p className="text-sm text-muted-foreground">
             Jira {b?.issue_types.join(', ') ?? 'Bug'} issues in {b?.jira_projects.length ? b.jira_projects.join(', ') : 'no projects'}
-            {team ? ` (team ${team})` : ''}. Set each team's Jira projects in Settings → Teams & tags. Days are UTC.
+. Split by team; set each team's Jira projects in Settings → Teams & tags. Days are UTC.
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-3">
-          <div role="group" aria-label="Bug time range" className="flex rounded-md border p-0.5">
-            {RANGES.map((r) => (
-              <button
-                key={r}
-                aria-pressed={days === r}
-                onClick={() => setDays(r)}
-                className={cn(
-                  'rounded-sm px-3 py-1 text-xs',
-                  days === r ? 'bg-primary text-primary-foreground' : 'text-muted-foreground hover:text-foreground',
-                )}
-              >
-                {r} days
-              </button>
-            ))}
-          </div>
           {b?.synced_at && (
             <span className="text-xs text-muted-foreground" title={formatDateTime(b.synced_at)}>
               Jira data {timeAgo(b.synced_at)}
             </span>
           )}
-          <a href={api.bugsCsvUrl(days, team)} download className={buttonVariants({ variant: 'outline', size: 'sm' })}>
+          <a href={api.bugsCsvUrl(start, end)} download className={buttonVariants({ variant: 'outline', size: 'sm' })}>
             <Download /> CSV
           </a>
           <Button
@@ -144,23 +117,19 @@ export function BugsSection({ team, jiraConfigured }: { team: string | null; jir
       </div>
 
       <div className="grid gap-4 lg:grid-cols-3">
-        <Card className="lg:col-span-2">
-          <CardHeader>
-            <CardTitle>Created vs resolved per day</CardTitle>
-            <CardDescription>
-              Resolved counts fixes only. Bugs closed as {b ? notFixedList(b.not_fixed_resolutions) : '…'} leave the
-              backlog but are not counted as resolved.
-            </CardDescription>
-          </CardHeader>
-          <CardContent>{b ? <DailyChart data={b.daily} /> : <Skeleton className="h-[240px]" />}</CardContent>
-        </Card>
-        <Card>
-          <CardHeader>
-            <CardTitle>Open bugs</CardTitle>
-            <CardDescription>Backlog at the end of each day.</CardDescription>
-          </CardHeader>
-          <CardContent>{b ? <DailyChart data={b.daily} backlog /> : <Skeleton className="h-[240px]" />}</CardContent>
-        </Card>
+        <BugChart
+          title="Created per day"
+          description="New bugs, by the day they were opened."
+          data={b}
+          field="created"
+        />
+        <BugChart
+          title="Resolved per day"
+          description={`Fixes only: bugs closed as ${b ? notFixedList(b.not_fixed_resolutions) : '…'} leave the backlog but are not counted.`}
+          data={b}
+          field="resolved"
+        />
+        <BugChart title="Open bugs" description="Backlog at the end of each day." data={b} field="open" />
       </div>
 
       {b && (
@@ -198,55 +167,38 @@ export function BugsSection({ team, jiraConfigured }: { team: string | null; jir
   )
 }
 
-function DailyChart({ data, backlog = false }: { data: BugDay[]; backlog?: boolean }) {
-  const summary = backlog
-    ? `Open bugs, ${data[0]?.open ?? 0} on ${data[0] ? dayLabel(data[0].date, true) : ''} to ${data.at(-1)?.open ?? 0} on ${data.at(-1) ? dayLabel(data.at(-1)!.date, true) : ''}`
-    : `Bugs created and resolved per day: ${data.reduce((n, d) => n + d.created, 0)} created, ${data.reduce((n, d) => n + d.resolved, 0)} resolved`
+function BugChart({
+  title,
+  description,
+  data,
+  field,
+}: {
+  title: string
+  description: string
+  data: BugMetrics | undefined
+  field: 'created' | 'resolved' | 'open'
+}) {
+  const teams = data ? Object.keys(data.daily_by_team) : []
+  const points: TeamPoint[] = (data?.daily ?? []).map((d, i) => ({
+    key: d.date,
+    label: dayLabel(d.date),
+    longLabel: dayLabel(d.date, true),
+    values: Object.fromEntries(teams.map((t) => [t, data!.daily_by_team[t][i]?.[field] ?? null])),
+  }))
   return (
-    <div role="img" aria-label={summary}>
-      <ResponsiveContainer width="100%" height={240}>
-        <LineChart data={data} margin={{ top: 8, right: 8, bottom: 0, left: 0 }} accessibilityLayer>
-          <CartesianGrid vertical={false} stroke="var(--viz-grid)" />
-          <XAxis
-            dataKey="date"
-            tick={tick}
-            tickLine={false}
-            axisLine={{ stroke: 'var(--viz-axis)' }}
-            tickFormatter={(d: string) => dayLabel(d)}
-            minTickGap={24}
-          />
-          <YAxis tick={tick} tickLine={false} axisLine={false} width={32} allowDecimals={false} />
-          <Tooltip
-            labelFormatter={(d) => dayLabel(String(d), true)}
-            contentStyle={{ background: 'var(--popover)', border: '1px solid var(--border)', borderRadius: 6, fontSize: 12 }}
-          />
-          {backlog ? (
-            <Line dataKey="open" name="open" stroke="var(--viz-series-1)" strokeWidth={2} dot={false} isAnimationActive={false} />
-          ) : (
-            <>
-              <Legend iconType="plainline" wrapperStyle={{ fontSize: 12 }} />
-              <Line
-                dataKey="created"
-                name="created"
-                stroke="var(--viz-critical)"
-                strokeWidth={2}
-                dot={false}
-                isAnimationActive={false}
-              />
-              <Line
-                dataKey="resolved"
-                name="resolved"
-                stroke="var(--viz-good)"
-                strokeWidth={2}
-                strokeDasharray="5 3"
-                dot={false}
-                isAnimationActive={false}
-              />
-            </>
-          )}
-        </LineChart>
-      </ResponsiveContainer>
-    </div>
+    <Card>
+      <CardHeader>
+        <CardTitle>{title}</CardTitle>
+        <CardDescription>{description}</CardDescription>
+      </CardHeader>
+      <CardContent>
+        {data ? (
+          <TeamChart points={points} teams={teams} kind="line" format={String} unit={title.toLowerCase()} integer />
+        ) : (
+          <Skeleton className="h-[248px]" />
+        )}
+      </CardContent>
+    </Card>
   )
 }
 
