@@ -190,3 +190,24 @@ class JiraIssue(SQLModel, table=True):
     resolved_at: datetime | None = Field(default=None, index=True)
     updated_at: datetime | None = None
     synced_at: datetime = Field(default_factory=utcnow)
+
+
+class ReviewChat(SQLModel, table=True):
+    """A dashboard chat around a headless Claude Code /pr-review session."""
+
+    id: str = Field(primary_key=True)
+    pr_url: str = Field(index=True)
+    title: str
+    created_at: datetime = Field(default_factory=utcnow, index=True)
+    session_id: str | None = None
+    # True while a turn runs; still True on startup means the API died mid-turn.
+    busy: bool = False
+    # [{"kind": "user" | "assistant" | "tool" | "error", "text": str}, ...]
+    items: list = Field(default_factory=list, sa_column=Column(JSON, nullable=False))
+    # Scheduled re-review: every N hours while the PR is open and not approved, only when
+    # the head moved past reviewed_sha. None = not scheduled.
+    rereview_hours: int | None = None
+    next_rereview_at: datetime | None = None
+    reviewed_sha: str | None = None
+    # Why the schedule last skipped or stopped, shown next to it.
+    schedule_note: str | None = None

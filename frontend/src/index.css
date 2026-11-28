@@ -313,3 +313,22 @@ html[data-skin="tiamat"] [data-slot="card-title"] {
 @media (prefers-reduced-motion: reduce) {
   html[data-skin="phosphor"] main h1::after { animation: none; }
 }
+
+/* Claude's markdown replies in PR review chats; no typography plugin here. */
+.chat-markdown {
+  @apply flex flex-col gap-2 leading-relaxed break-words;
+}
+.chat-markdown h1, .chat-markdown h2, .chat-markdown h3, .chat-markdown h4 {
+  @apply mt-2 font-semibold;
+}
+.chat-markdown h1 { @apply text-lg; }
+.chat-markdown h2 { @apply text-base; }
+.chat-markdown ul { @apply list-disc pl-5; }
+.chat-markdown ol { @apply list-decimal pl-5; }
+.chat-markdown a { @apply text-primary underline; }
+.chat-markdown code { @apply rounded bg-muted px-1 py-0.5 font-mono text-[0.85em]; }
+.chat-markdown pre { @apply overflow-x-auto rounded-lg bg-muted p-3; }
+.chat-markdown pre code { @apply bg-transparent p-0; }
+.chat-markdown blockquote { @apply border-l-2 pl-3 text-muted-foreground; }
+.chat-markdown table { @apply block overflow-x-auto text-xs; }
+.chat-markdown th, .chat-markdown td { @apply border px-2 py-1 text-left align-top; }

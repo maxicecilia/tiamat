@@ -7,6 +7,7 @@ import pytest
 _tmp = Path(tempfile.mkdtemp(prefix="tiamat-test-"))
 os.environ["TIAMAT_DATA_DIR"] = str(_tmp)
 os.environ["TIAMAT_DISABLE_POLLER"] = "1"
+os.environ["TIAMAT_DISABLE_REREVIEWS"] = "1"
 os.environ["TIAMAT_DATABASE_URL"] = f"sqlite:///{_tmp / 'test.db'}"
 # Deterministic seed input, independent of the developer's .env.
 os.environ["REPOSITORIES"] = "acme/api,acme/web"
