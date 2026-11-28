@@ -452,3 +452,39 @@ def test_token_key(monkeypatch):
 def test_merge_rejects_unknown_method():
     with pytest.raises(ValueError):
         gh.merge_pull_request("acme/api", 9, "abc123", method="fast-forward")
+
+
+def test_comment_on_pull_request_posts_to_the_issue_thread(monkeypatch):
+    sent = {}
+
+    def fake_request(method, repo, path, **kwargs):
+        sent.update(method=method, path=path, json=kwargs.get("json"))
+        response = requests.Response()
+        response.status_code = 201
+        response._content = b'{"html_url": "https://github.com/acme/api/pull/7#issuecomment-9"}'
+        return response
+
+    monkeypatch.setattr(gh, "_request", fake_request)
+    url = gh.comment_on_pull_request("acme/api", 7, "Looks good")
+    assert url == "https://github.com/acme/api/pull/7#issuecomment-9"
+    assert sent == {"method": "POST", "path": "repos/acme/api/issues/7/comments", "json": {"body": "Looks good"}}
+
+
+def test_approve_pull_request_pins_the_commit(monkeypatch):
+    sent = {}
+
+    def fake_request(method, repo, path, **kwargs):
+        sent.update(method=method, path=path, json=kwargs.get("json"))
+        response = requests.Response()
+        response.status_code = 200
+        response._content = b'{"html_url": "https://github.com/acme/api/pull/7#pullrequestreview-3"}'
+        return response
+
+    monkeypatch.setattr(gh, "_request", fake_request)
+    url = gh.approve_pull_request("acme/api", 7, "abc123", "")
+    assert url.endswith("pullrequestreview-3")
+    assert sent == {
+        "method": "POST",
+        "path": "repos/acme/api/pulls/7/reviews",
+        "json": {"commit_id": "abc123", "event": "APPROVE"},
+    }

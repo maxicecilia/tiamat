@@ -1,17 +1,17 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { ArrowLeft, Clock, ExternalLink, Loader2, Square, TriangleAlert, Wrench } from 'lucide-react'
+import { ArrowLeft, BadgeCheck, CircleCheck, Clock, ExternalLink, Loader2, MessageSquarePlus, Square, TriangleAlert, Wrench } from 'lucide-react'
 import { type FormEvent, type KeyboardEvent, useEffect, useRef, useState } from 'react'
 import Markdown from 'react-markdown'
 import { Link, useParams } from 'react-router-dom'
 import remarkGfm from 'remark-gfm'
 import { toast } from 'sonner'
 import { Button } from '@/components/ui/button'
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import { Skeleton } from '@/components/ui/skeleton'
 import { Textarea } from '@/components/ui/textarea'
 import { api, type ReviewChat, type ReviewChatItem } from '@/lib/api'
 import { formatDateTime } from '@/lib/time'
-import { cn } from '@/lib/utils'
 
 export default function ReviewChatPage() {
   const { id = '' } = useParams()
@@ -80,6 +80,7 @@ export default function ReviewChatPage() {
   if (!chat.data) return <Skeleton className="h-64 w-full" />
 
   const { title, pr_url, busy, items, session_id, cwd } = chat.data
+  const groups = groupTools(items)
   return (
     <div className="mx-auto flex max-w-4xl flex-col gap-4">
       <div className="flex flex-col gap-1">
@@ -97,12 +98,19 @@ export default function ReviewChatPage() {
             </span>
           )}
         </p>
-        <RereviewSchedule chat={chat.data} />
+        <div className="flex flex-wrap items-start justify-between gap-2">
+          <RereviewSchedule chat={chat.data} />
+          <ApproveDialog chat={chat.data} />
+        </div>
       </div>
 
       <div className="flex flex-col gap-3">
-        {groupTools(items).map((group, i) =>
-          Array.isArray(group) ? <ToolRun key={i} tools={group} /> : <ChatItem key={i} item={group} />,
+        {groups.map((group, i) =>
+          Array.isArray(group) ? (
+            <ToolRun key={i} tools={group} />
+          ) : (
+            <ChatItem key={i} item={group} chatId={id} prUrl={pr_url} streaming={busy && i === groups.length - 1} />
+          ),
         )}
         {busy && (
           <p className="flex items-center gap-2 text-sm text-muted-foreground">
@@ -223,7 +231,9 @@ function ToolRun({ tools }: { tools: string[] }) {
   )
 }
 
-function ChatItem({ item }: { item: ReviewChatItem }) {
+type ChatItemProps = { item: ReviewChatItem; chatId: string; prUrl: string; streaming: boolean }
+
+function ChatItem({ item, chatId, prUrl, streaming }: ChatItemProps) {
   if (item.kind === 'error') {
     return (
       <p className="flex items-center gap-2 rounded-lg bg-destructive/10 px-3 py-2 text-sm text-destructive">
@@ -231,15 +241,182 @@ function ChatItem({ item }: { item: ReviewChatItem }) {
       </p>
     )
   }
+  if (item.kind === 'posted' || item.kind === 'approved') {
+    return (
+      <p className="flex items-center gap-2 text-xs text-emerald-600 dark:text-emerald-400">
+        <CircleCheck className="size-3.5 shrink-0" aria-hidden />
+        {item.kind === 'approved' ? 'You approved the PR' : 'You posted a comment on the PR'} ·
+        <a href={item.text} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1 hover:underline">
+          view on GitHub <ExternalLink className="size-3" aria-hidden />
+        </a>
+      </p>
+    )
+  }
+  if (item.kind === 'user') {
+    return (
+      <div className="ml-auto max-w-[80%] rounded-xl bg-primary/15 px-4 py-3 text-sm">
+        <p className="whitespace-pre-wrap">{item.text}</p>
+      </div>
+    )
+  }
   return (
-    <div
-      className={cn(
-        'rounded-xl px-4 py-3 text-sm',
-        item.kind === 'user' ? 'ml-auto max-w-[80%] bg-primary/15' : 'border bg-card text-card-foreground shadow-xs',
+    <div className="rounded-xl border bg-card px-4 py-3 text-sm text-card-foreground shadow-xs">
+      <ChatMarkdown text={item.text} />
+      {!streaming && item.text.trim() && (
+        <div className="mt-2 flex justify-end border-t border-dashed pt-2">
+          <PostCommentDialog chatId={chatId} prUrl={prUrl} text={item.text} />
+        </div>
       )}
-    >
-      {item.kind === 'user' ? <p className="whitespace-pre-wrap">{item.text}</p> : <ChatMarkdown text={item.text} />}
     </div>
+  )
+}
+
+/** Approve on GitHub, pinned to the head commit you saw here. You click it; Claude can't. */
+function ApproveDialog({ chat }: { chat: ReviewChat }) {
+  const qc = useQueryClient()
+  const [open, setOpen] = useState(false)
+  const [body, setBody] = useState('')
+  const pr = useQuery({
+    queryKey: ['review-chat-pr', chat.id],
+    queryFn: () => api.reviewChatPr(chat.id),
+    enabled: open,
+    staleTime: 0,
+  })
+  const approve = useMutation({
+    mutationFn: (sha: string) => api.approveReviewChatPr(chat.id, sha, body),
+    onSuccess: (data) => {
+      qc.setQueryData(['review-chat', chat.id], data)
+      qc.invalidateQueries({ queryKey: ['review-chats'] })
+      qc.invalidateQueries({ queryKey: ['pr-queue'] })
+      toast.success('PR approved')
+      setOpen(false)
+    },
+    onError: (e) => toast.error('Could not approve', { description: e.message }),
+  })
+  const state = pr.data
+  const blocked = state && (state.state !== 'open' ? `The PR is ${state.state}.` : null)
+  const unreviewed = state && chat.reviewed_sha && state.head_sha !== chat.reviewed_sha
+  return (
+    <>
+      <Button
+        size="sm"
+        variant="outline"
+        onClick={() => {
+          setBody('')
+          setOpen(true)
+        }}
+      >
+        <BadgeCheck aria-hidden /> Approve PR
+      </Button>
+      <Dialog open={open} onOpenChange={setOpen}>
+        <DialogContent className="sm:max-w-lg">
+          <DialogHeader>
+            <DialogTitle>Approve this PR?</DialogTitle>
+            <DialogDescription>
+              Submitted as your GitHub token's user on{' '}
+              <span className="font-mono">{chat.pr_url.replace('https://github.com/', '')}</span>.
+            </DialogDescription>
+          </DialogHeader>
+          {pr.isPending ? (
+            <Skeleton className="h-16" />
+          ) : pr.isError ? (
+            <p className="text-sm text-destructive">{pr.error.message}</p>
+          ) : (
+            state && (
+              <div className="flex flex-col gap-2 text-sm">
+                <p>
+                  Approving commit <code className="font-mono">{state.head_sha.slice(0, 7)}</code>
+                  {state.draft && ' (draft PR)'}. If new commits land before you click, the approval is refused.
+                </p>
+                {state.approved_by.length > 0 && (
+                  <p className="text-muted-foreground">Already approved by {state.approved_by.join(', ')}.</p>
+                )}
+                {state.changes_requested_by.length > 0 && (
+                  <p className="text-muted-foreground">Changes requested by {state.changes_requested_by.join(', ')}.</p>
+                )}
+                {unreviewed && (
+                  <p className="flex items-start gap-2 rounded-lg bg-amber-500/10 px-3 py-2 text-amber-700 dark:text-amber-300">
+                    <TriangleAlert className="mt-0.5 size-4 shrink-0" aria-hidden />
+                    Claude last reviewed {chat.reviewed_sha?.slice(0, 7)}; the PR has newer commits it hasn't seen.
+                  </p>
+                )}
+                {blocked && <p className="text-destructive">{blocked}</p>}
+                <Textarea
+                  value={body}
+                  onChange={(e) => setBody(e.target.value)}
+                  placeholder="Optional comment"
+                  aria-label="Approval comment"
+                  className="min-h-20"
+                />
+              </div>
+            )
+          )}
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setOpen(false)}>
+              Cancel
+            </Button>
+            <Button disabled={!state || !!blocked || approve.isPending} onClick={() => state && approve.mutate(state.head_sha)}>
+              {approve.isPending ? 'Approving…' : 'Approve'}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+    </>
+  )
+}
+
+/** You review and edit the text, then post it yourself; Claude never posts to GitHub. */
+function PostCommentDialog({ chatId, prUrl, text }: { chatId: string; prUrl: string; text: string }) {
+  const qc = useQueryClient()
+  const [open, setOpen] = useState(false)
+  const [body, setBody] = useState(text)
+  const post = useMutation({
+    mutationFn: () => api.postReviewComment(chatId, body.trim()),
+    onSuccess: (data) => {
+      qc.setQueryData(['review-chat', chatId], data)
+      toast.success('Comment posted on the PR')
+      setOpen(false)
+    },
+    onError: (e) => toast.error('Could not post the comment', { description: e.message }),
+  })
+  return (
+    <>
+      <Button
+        size="xs"
+        variant="ghost"
+        onClick={() => {
+          setBody(text)
+          setOpen(true)
+        }}
+      >
+        <MessageSquarePlus className="size-3" aria-hidden /> Post as comment
+      </Button>
+      <Dialog open={open} onOpenChange={setOpen}>
+        <DialogContent className="sm:max-w-2xl">
+          <DialogHeader>
+            <DialogTitle>Post a comment on the PR?</DialogTitle>
+            <DialogDescription>
+              Edit it first if you like. It's posted as your GitHub token's user on{' '}
+              <span className="font-mono">{prUrl.replace('https://github.com/', '')}</span>, visible to everyone with access.
+            </DialogDescription>
+          </DialogHeader>
+          <Textarea
+            value={body}
+            onChange={(e) => setBody(e.target.value)}
+            className="max-h-[50vh] min-h-48 font-mono text-xs"
+            aria-label="Comment"
+          />
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setOpen(false)}>
+              Cancel
+            </Button>
+            <Button disabled={!body.trim() || post.isPending} onClick={() => post.mutate()}>
+              {post.isPending ? 'Posting…' : 'Post to PR'}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+    </>
   )
 }
 

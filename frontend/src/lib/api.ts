@@ -41,7 +41,8 @@ export type PrQueue = {
   truncated: { project_id: number; repo: string }[]
 }
 
-export type ReviewChatItem = { kind: 'user' | 'assistant' | 'tool' | 'error'; text: string }
+/** 'posted' / 'approved': a comment or approval you published; its text is the URL. */
+export type ReviewChatItem = { kind: 'user' | 'assistant' | 'tool' | 'error' | 'posted' | 'approved'; text: string }
 export type ReviewChatSummary = {
   id: string
   pr_url: string
@@ -56,6 +57,16 @@ export type ReviewChatSummary = {
   next_rereview_at: string | null
   /** Why the schedule last skipped or stopped. */
   schedule_note: string | null
+  /** Head commit Claude last reviewed (null if unknown). */
+  reviewed_sha: string | null
+}
+export type ReviewPrState = {
+  state: 'open' | 'closed' | 'merged'
+  draft: boolean
+  head_sha: string
+  approved: boolean
+  approved_by: string[]
+  changes_requested_by: string[]
 }
 export type ReviewChat = ReviewChatSummary & { items: ReviewChatItem[] }
 
@@ -444,6 +455,11 @@ export const api = {
   deleteReviewChat: (id: string) => request<void>(`/review-chats/${id}`, { method: 'DELETE' }),
   scheduleReviewChat: (id: string, hours: number | null) =>
     request<ReviewChat>(`/review-chats/${id}/schedule`, json('PUT', { hours })),
+  postReviewComment: (id: string, body: string) =>
+    request<ReviewChat>(`/review-chats/${id}/comment`, json('POST', { body })),
+  reviewChatPr: (id: string) => request<ReviewPrState>(`/review-chats/${id}/pr`),
+  approveReviewChatPr: (id: string, sha: string, body: string) =>
+    request<ReviewChat>(`/review-chats/${id}/approve`, json('POST', { sha, body })),
   stopReviewChat: (id: string) => request<ReviewChat>(`/review-chats/${id}/stop`, { method: 'POST' }),
   deployOverview: () => request<DeployOverviewRow[]>('/deploys/overview'),
   deployments: (limit = 50, filters: { project_id?: number | null; environment?: string | null } = {}) => {
