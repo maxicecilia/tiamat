@@ -72,7 +72,8 @@ DISALLOWED_TOOLS = [
     "Read(**/.env.*)",
 ]
 
-ItemKind = Literal["user", "assistant", "tool", "error"]
+# "posted" / "approved": a comment or approval you published from the chat; text is its URL.
+ItemKind = Literal["user", "assistant", "tool", "error", "posted", "approved"]
 
 
 @dataclass
@@ -119,6 +120,7 @@ class Chat:
             if self.next_rereview_at
             else None,
             "schedule_note": self.schedule_note,
+            "reviewed_sha": self.reviewed_sha,
             "items": [{"kind": i.kind, "text": i.text} for i in self.items],
         }
 
@@ -285,6 +287,42 @@ async def _kill(proc: asyncio.subprocess.Process | None, grace: float = 5) -> No
             os.killpg(proc.pid, signal.SIGKILL)
     except ProcessLookupError:
         pass
+
+
+async def post_comment(chat: Chat, body: str) -> str:
+    """Publish `body` as a PR comment. Only ever called from your click in the UI:
+    Claude's own tools can't write to GitHub."""
+    repo, number = pr_ref(chat.pr_url)
+    url = await asyncio.to_thread(gh.comment_on_pull_request, repo, number, body)
+    chat.items.append(Item("posted", url))
+    chat._open_text = False
+    _save(chat)
+    return url
+
+
+class ApproveRefused(RuntimeError):
+    pass
+
+
+async def approve(chat: Chat, sha: str, body: str = "") -> str:
+    """Approve the PR at the commit you saw. Only ever called from your click in the UI."""
+    status = await asyncio.to_thread(pr_status, chat.pr_url)
+    if status["state"] != "open":
+        raise ApproveRefused(f"The PR is {status['state']}")
+    if status["head_sha"] != sha:
+        raise ApproveRefused(
+            f"The PR has new commits since you opened this (now at {status['head_sha'][:7]}); "
+            "check them first"
+        )
+    repo, number = pr_ref(chat.pr_url)
+    url = await asyncio.to_thread(gh.approve_pull_request, repo, number, sha, body)
+    chat.items.append(Item("approved", url))
+    chat._open_text = False
+    if chat.rereview_hours:
+        chat.rereview_hours = chat.next_rereview_at = None
+        chat.schedule_note = "Stopped: you approved the PR"
+    _save(chat)
+    return url
 
 
 class ScheduleRefused(RuntimeError):

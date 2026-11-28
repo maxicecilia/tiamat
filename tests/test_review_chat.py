@@ -247,6 +247,86 @@ def test_only_offered_intervals(client):
     assert res.status_code == 409
 
 
+def test_post_comment_publishes_your_text_and_records_it(client, monkeypatch):
+    posted = []
+
+    def fake_comment(repo, number, body):
+        posted.append((repo, number, body))
+        return "https://github.com/acme/api/pull/7#issuecomment-1"
+
+    monkeypatch.setattr(review_chat.gh, "comment_on_pull_request", fake_comment)
+    chat = client.post("/api/review-chats", json={"pr_url": PR}).json()
+    wait_idle(client, chat["id"])
+
+    res = client.post(f"/api/review-chats/{chat['id']}/comment", json={"body": "Edited by me"})
+    assert res.status_code == 200
+    assert posted == [("acme/api", 7, "Edited by me")]
+    assert res.json()["items"][-1] == {
+        "kind": "posted",
+        "text": "https://github.com/acme/api/pull/7#issuecomment-1",
+    }
+
+
+def test_post_comment_reports_github_errors(client, monkeypatch):
+    def refuse(*_):
+        raise review_chat.gh.GitHubError("Resource not accessible", 403)
+
+    monkeypatch.setattr(review_chat.gh, "comment_on_pull_request", refuse)
+    chat = client.post("/api/review-chats", json={"pr_url": PR}).json()
+    wait_idle(client, chat["id"])
+    res = client.post(f"/api/review-chats/{chat['id']}/comment", json={"body": "x"})
+    assert res.status_code == 502
+    assert "not accessible" in res.json()["detail"]
+
+
+def test_post_comment_refused_cross_site(client):
+    chat = client.post("/api/review-chats", json={"pr_url": PR}).json()
+    wait_idle(client, chat["id"])
+    res = client.post(
+        f"/api/review-chats/{chat['id']}/comment",
+        json={"body": "x"},
+        headers={"Origin": "https://evil.example"},
+    )
+    assert res.status_code == 403
+
+
+def test_approve_at_the_commit_you_saw_and_stop_the_schedule(client, monkeypatch):
+    approvals = []
+
+    def fake_approve(repo, number, sha, body):
+        approvals.append((repo, number, sha, body))
+        return "https://github.com/acme/api/pull/7#pullrequestreview-1"
+
+    monkeypatch.setattr(review_chat.gh, "approve_pull_request", fake_approve)
+    chat = _scheduled(client)
+    assert client.get(f"/api/review-chats/{chat['id']}/pr").json()["head_sha"] == "sha-1"
+
+    res = client.post(
+        f"/api/review-chats/{chat['id']}/approve", json={"sha": "sha-1abc", "body": " LGTM "}
+    )
+    assert res.status_code == 409  # not the head on GitHub
+    assert "new commits" in res.json()["detail"]
+    pr["head_sha"] = "abcdef1234"
+    res = client.post(
+        f"/api/review-chats/{chat['id']}/approve", json={"sha": "abcdef1234", "body": " LGTM "}
+    )
+    assert res.status_code == 200, res.text
+    assert approvals == [("acme/api", 7, "abcdef1234", "LGTM")]
+    data = res.json()
+    assert data["items"][-1]["kind"] == "approved"
+    assert data["rereview_hours"] is None
+    assert data["schedule_note"] == "Stopped: you approved the PR"
+
+
+def test_cannot_approve_a_closed_pr(client):
+    chat = client.post("/api/review-chats", json={"pr_url": PR}).json()
+    wait_idle(client, chat["id"])
+    pr.update(state="merged", head_sha="abcdef1234")
+    res = client.post(f"/api/review-chats/{chat['id']}/approve", json={"sha": "abcdef1234"})
+    assert res.status_code == 409
+    assert "merged" in res.json()["detail"]
+
+
 def test_unknown_chat_is_404(client):
     assert client.get("/api/review-chats/nope").status_code == 404
 

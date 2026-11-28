@@ -37,6 +37,15 @@ class Schedule(SQLModel):
     hours: int | None  # None turns the re-review schedule off
 
 
+class Comment(SQLModel):
+    body: str = Field(min_length=1, max_length=65_536)  # GitHub's comment limit
+
+
+class Approval(SQLModel):
+    sha: str = Field(min_length=7, max_length=64)  # the head you saw; a newer one is refused
+    body: str = Field(default="", max_length=65_536)
+
+
 class ChatMessage(SQLModel):
     text: str = Field(min_length=1, max_length=20_000)
 
@@ -121,4 +130,46 @@ async def schedule_chat(chat_id: str, data: Schedule):
         raise HTTPException(409, str(exc)) from exc
     except gh.GitHubError as exc:
         raise HTTPException(502, f"Couldn't check the PR on GitHub: {exc}") from exc
+    return chat.public()
+
+
+@router.post("/review-chats/{chat_id}/comment")
+async def post_comment(chat_id: str, data: Comment):
+    """Post text you reviewed (usually a Claude reply you edited) as a PR comment."""
+    chat = _chat(chat_id)
+    if not gh.is_configured():
+        raise HTTPException(503, "GITHUB_TOKEN is not set")
+    try:
+        await review_chat.post_comment(chat, data.body)
+    except gh.GitHubError as exc:
+        raise HTTPException(502, f"GitHub refused the comment: {exc}") from exc
+    return chat.public()
+
+
+@router.get("/review-chats/{chat_id}/pr")
+async def chat_pr(chat_id: str):
+    """The PR's live state, for the approve dialog."""
+    chat = _chat(chat_id)
+    if not gh.is_configured():
+        raise HTTPException(503, "GITHUB_TOKEN is not set")
+    try:
+        status = await asyncio.to_thread(review_chat.pr_status, chat.pr_url)
+    except gh.GitHubError as exc:
+        raise HTTPException(502, f"Couldn't check the PR on GitHub: {exc}") from exc
+    keys = ("state", "draft", "head_sha", "approved", "approved_by", "changes_requested_by")
+    return {k: status.get(k) for k in keys}
+
+
+@router.post("/review-chats/{chat_id}/approve")
+async def approve_pr(chat_id: str, data: Approval):
+    """Approve the PR at the commit you saw (you click this; Claude can't)."""
+    chat = _chat(chat_id)
+    if not gh.is_configured():
+        raise HTTPException(503, "GITHUB_TOKEN is not set")
+    try:
+        await review_chat.approve(chat, data.sha, data.body.strip())
+    except review_chat.ApproveRefused as exc:
+        raise HTTPException(409, str(exc)) from exc
+    except gh.GitHubError as exc:
+        raise HTTPException(502, f"GitHub refused the approval: {exc}") from exc
     return chat.public()

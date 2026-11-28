@@ -310,6 +310,26 @@ def create_pull_request(repo: str, base: str, head: str) -> tuple[str, bool]:
     raise GitHubError(_error_message(response), response.status_code)
 
 
+def comment_on_pull_request(repo: str, number: int, body: str) -> str:
+    """Add a conversation comment to the PR; returns its URL."""
+    response = _request("POST", repo, f"repos/{repo}/issues/{number}/comments", json={"body": body})
+    if response.status_code != 201:
+        raise GitHubError(_error_message(response), response.status_code)
+    return _json(response)["html_url"]
+
+
+def approve_pull_request(repo: str, number: int, sha: str, body: str = "") -> str:
+    """Approve the PR at commit `sha` (not whatever the head is by then); returns the
+    review's URL."""
+    payload = {"commit_id": sha, "event": "APPROVE"}
+    if body:
+        payload["body"] = body
+    response = _request("POST", repo, f"repos/{repo}/pulls/{number}/reviews", json=payload)
+    if response.status_code != 200:
+        raise GitHubError(_error_message(response), response.status_code)
+    return _json(response)["html_url"]
+
+
 def create_release(
     repo: str,
     tag: str,
