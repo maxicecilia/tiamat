@@ -1,0 +1,262 @@
+import sys
+import time
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+
+import pytest
+from sqlmodel import Session, delete
+
+from api import review_chat
+from api.db import engine
+from api.models import ReviewChat
+
+FAKE = Path(__file__).parent / "fixtures" / "fake_claude.py"
+PR = "https://github.com/acme/api/pull/7"
+pr: dict = {}  # what the fake GitHub says about PR, per test
+
+
+@pytest.fixture(autouse=True)
+def fake_claude(monkeypatch, tmp_path):
+    script = tmp_path / "claude"
+    script.write_text(f'#!/bin/sh\nexec {sys.executable} {FAKE} "$@"\n')
+    script.chmod(0o755)
+    monkeypatch.setenv("TIAMAT_CLAUDE_BIN", str(script))
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "must-not-leak")
+    review_chat._chats.clear()
+    pr.update(state="open", approved=False, head_sha="sha-1")
+    monkeypatch.setattr(review_chat, "pr_status", lambda url: dict(pr))
+    monkeypatch.setattr(review_chat.gh, "is_configured", lambda: True)
+    with Session(engine) as session:
+        session.exec(delete(ReviewChat))
+        session.commit()
+
+
+def wait_idle(client, chat_id):
+    for _ in range(100):
+        chat = client.get(f"/api/review-chats/{chat_id}").json()
+        if not chat["busy"]:
+            return chat
+        time.sleep(0.05)
+    raise AssertionError("chat never finished")
+
+
+def test_review_runs_pr_review_skill_then_resumes(client):
+    res = client.post("/api/review-chats", json={"pr_url": PR, "title": "Fix it"})
+    assert res.status_code == 201
+    chat = wait_idle(client, res.json()["id"])
+
+    assert chat["session_id"] == "sess-1"
+    assert [i["kind"] for i in chat["items"]] == ["user", "tool", "assistant"]
+    assert chat["items"][1]["text"] == "Bash gh pr view 7"
+    assert chat["items"][2]["text"] == f"You said: /pr-review {PR}"
+
+    client.post(f"/api/review-chats/{chat['id']}/messages", json={"text": "any risks?"})
+    chat = wait_idle(client, chat["id"])
+    assert chat["items"][-1]["text"] == "You said: any risks?"
+
+
+def test_same_pr_reuses_its_chat(client):
+    first = client.post("/api/review-chats", json={"pr_url": PR}).json()
+    wait_idle(client, first["id"])
+    again = client.post("/api/review-chats", json={"pr_url": PR}).json()
+    assert again["id"] == first["id"]
+    listed = client.get("/api/review-chats").json()
+    assert [c["id"] for c in listed] == [first["id"]]
+    assert listed[0]["title"] == "acme/api #7"
+    assert listed[0]["preview"] == f"You said: /pr-review {PR}"
+    assert "items" not in listed[0]
+
+
+def test_rejects_anything_but_a_github_pr_url(client):
+    res = client.post(
+        "/api/review-chats", json={"pr_url": "https://github.com/acme/api/pull/7; rm -rf ~"}
+    )
+    assert res.status_code == 422
+
+
+def test_only_your_projects_prs(client):
+    res = client.post("/api/review-chats", json={"pr_url": "https://github.com/evil/repo/pull/1"})
+    assert res.status_code == 422
+
+
+def test_cross_site_post_is_refused(client):
+    res = client.post(
+        "/api/review-chats", json={"pr_url": PR}, headers={"Origin": "https://evil.example"}
+    )
+    assert res.status_code == 403
+
+
+def test_stop_kills_the_turn(client, monkeypatch):
+    monkeypatch.setenv("FAKE_CLAUDE_HANG", "1")
+    chat = client.post("/api/review-chats", json={"pr_url": PR}).json()
+    client.post(f"/api/review-chats/{chat['id']}/stop")
+    chat = wait_idle(client, chat["id"])
+    assert chat["items"][-1] == {"kind": "error", "text": "Stopped."}
+
+
+def test_failed_first_turn_is_not_reused(client, monkeypatch):
+    monkeypatch.setenv("FAKE_CLAUDE_FAIL", "1")
+    first = client.post("/api/review-chats", json={"pr_url": PR}).json()
+    first = wait_idle(client, first["id"])
+    assert first["items"][-1]["kind"] == "error"
+    monkeypatch.delenv("FAKE_CLAUDE_FAIL")
+    again = client.post("/api/review-chats", json={"pr_url": PR}).json()
+    assert again["id"] != first["id"]
+
+
+def test_noisy_stderr_does_not_hang(client, monkeypatch):
+    monkeypatch.setenv("FAKE_CLAUDE_STDERR", "1")
+    chat = client.post("/api/review-chats", json={"pr_url": PR}).json()
+    chat = wait_idle(client, chat["id"])
+    assert chat["items"][-1]["kind"] == "assistant"
+
+
+def test_reviews_survive_a_restart(client):
+    chat = client.post("/api/review-chats", json={"pr_url": PR}).json()
+    chat = wait_idle(client, chat["id"])
+
+    review_chat._chats.clear()
+    review_chat.load()
+
+    assert client.get(f"/api/review-chats/{chat['id']}").json() == chat
+    client.post(f"/api/review-chats/{chat['id']}/messages", json={"text": "still there?"})
+    resumed = wait_idle(client, chat["id"])
+    assert resumed["items"][-1]["text"] == "You said: still there?"
+
+
+def test_turn_cut_off_by_a_crash_is_marked_interrupted(client):
+    with Session(engine) as session:
+        session.add(
+            ReviewChat(
+                id="crashed",
+                pr_url=PR,
+                title="t",
+                session_id="sess-1",
+                busy=True,
+                items=[{"kind": "user", "text": "Review it"}],
+            )
+        )
+        session.commit()
+    review_chat.load()
+
+    chat = client.get("/api/review-chats/crashed").json()
+    assert chat["busy"] is False
+    assert chat["items"][-1] == {"kind": "error", "text": review_chat.INTERRUPTED}
+    with Session(engine) as session:
+        assert session.get(ReviewChat, "crashed").busy is False
+
+
+def test_shutdown_records_the_interruption(client, monkeypatch):
+    monkeypatch.setenv("FAKE_CLAUDE_HANG", "1")
+    chat = client.post("/api/review-chats", json={"pr_url": PR}).json()
+    client.portal.call(review_chat.shutdown)
+    with Session(engine) as session:
+        row = session.get(ReviewChat, chat["id"])
+        assert row.busy is False
+        assert row.items[-1] == {"kind": "error", "text": review_chat.INTERRUPTED}
+
+
+def test_delete(client):
+    chat = client.post("/api/review-chats", json={"pr_url": PR}).json()
+    wait_idle(client, chat["id"])
+    assert client.delete(f"/api/review-chats/{chat['id']}").status_code == 204
+    assert client.get(f"/api/review-chats/{chat['id']}").status_code == 404
+    with Session(engine) as session:
+        assert session.get(ReviewChat, chat["id"]) is None
+
+
+def _scheduled(client, hours=4):
+    chat = client.post("/api/review-chats", json={"pr_url": PR}).json()
+    wait_idle(client, chat["id"])
+    res = client.put(f"/api/review-chats/{chat['id']}/schedule", json={"hours": hours})
+    assert res.status_code == 200, res.text
+    return res.json()
+
+
+def _run_due(client, hours_later=5):
+    later = datetime.now(UTC) + timedelta(hours=hours_later)
+    client.portal.call(review_chat.run_due_rereviews, later)
+
+
+def test_schedule_rereviews_new_commits_in_the_same_session(client):
+    chat = _scheduled(client)
+    assert chat["rereview_hours"] == 4 and chat["next_rereview_at"]
+
+    _run_due(client, hours_later=1)  # not due yet
+    assert len(client.get(f"/api/review-chats/{chat['id']}").json()["items"]) == 3
+
+    pr["head_sha"] = "sha-2"
+    _run_due(client)
+    chat = wait_idle(client, chat["id"])
+    assert chat["items"][-3]["text"] == "Scheduled re-review: new commits up to sha-2"
+    assert "focus on what changed" in chat["items"][-1]["text"]
+    assert chat["rereview_hours"] == 4
+    assert chat["schedule_note"].endswith("re-reviewed sha-2")
+
+
+def test_schedule_skips_when_nothing_changed(client):
+    chat = _scheduled(client)
+    _run_due(client)
+    chat = client.get(f"/api/review-chats/{chat['id']}").json()
+    assert not chat["busy"] and len(chat["items"]) == 3
+    assert chat["schedule_note"].endswith("skipped, no new commits")
+    assert chat["rereview_hours"] == 4
+
+
+@pytest.mark.parametrize(
+    ("change", "reason"),
+    [
+        ({"approved": True}, "PR approved"),
+        ({"state": "merged"}, "PR merged"),
+        ({"state": "closed"}, "PR closed"),
+    ],
+)
+def test_schedule_stops_once_the_pr_is_done(client, change, reason):
+    chat = _scheduled(client)
+    pr.update(change, head_sha="sha-2")
+    _run_due(client)
+    chat = client.get(f"/api/review-chats/{chat['id']}").json()
+    assert chat["rereview_hours"] is None and chat["next_rereview_at"] is None
+    assert chat["schedule_note"].endswith(reason)
+    assert not chat["busy"]
+
+
+def test_cannot_schedule_an_approved_pr(client):
+    chat = client.post("/api/review-chats", json={"pr_url": PR}).json()
+    wait_idle(client, chat["id"])
+    pr["approved"] = True
+    res = client.put(f"/api/review-chats/{chat['id']}/schedule", json={"hours": 4})
+    assert res.status_code == 409
+    assert "approved" in res.json()["detail"]
+
+
+def test_schedule_survives_restart_and_can_be_turned_off(client):
+    chat = _scheduled(client, hours=8)
+    review_chat._chats.clear()
+    review_chat.load()
+    assert client.get(f"/api/review-chats/{chat['id']}").json()["rereview_hours"] == 8
+
+    res = client.put(f"/api/review-chats/{chat['id']}/schedule", json={"hours": None})
+    assert res.json()["rereview_hours"] is None
+
+
+def test_only_offered_intervals(client):
+    chat = client.post("/api/review-chats", json={"pr_url": PR}).json()
+    wait_idle(client, chat["id"])
+    res = client.put(f"/api/review-chats/{chat['id']}/schedule", json={"hours": 1})
+    assert res.status_code == 409
+
+
+def test_unknown_chat_is_404(client):
+    assert client.get("/api/review-chats/nope").status_code == 404
+
+
+def test_subscription_login_is_used_not_an_api_key():
+    assert "ANTHROPIC_API_KEY" not in review_chat._env()
+
+
+def test_missing_claude_is_503(client, monkeypatch):
+    monkeypatch.setenv("TIAMAT_CLAUDE_BIN", "")
+    monkeypatch.setattr(review_chat.shutil, "which", lambda _: None)
+    res = client.post("/api/review-chats", json={"pr_url": PR})
+    assert res.status_code == 503

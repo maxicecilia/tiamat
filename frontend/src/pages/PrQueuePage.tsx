@@ -1,10 +1,12 @@
-import { useQuery } from '@tanstack/react-query'
-import { ChevronDown, ChevronRight, CircleCheck, CircleDashed, CircleX, ExternalLink, MessageSquare, RefreshCw, TriangleAlert } from 'lucide-react'
+import { useMutation, useQuery } from '@tanstack/react-query'
+import { ChevronDown, ChevronRight, CircleCheck, CircleDashed, CircleX, ExternalLink, Loader2, MessageSquare, Sparkles, RefreshCw, TriangleAlert } from 'lucide-react'
 import { type ReactNode, useEffect, useState } from 'react'
+import { Link, useNavigate } from 'react-router-dom'
+import { toast } from 'sonner'
 import { Avatar, AvatarStack } from '@/components/Avatar'
 import { MergePrDialog } from '@/components/MergePrDialog'
 import { Badge } from '@/components/ui/badge'
-import { Button } from '@/components/ui/button'
+import { Button, buttonVariants } from '@/components/ui/button'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import { Skeleton } from '@/components/ui/skeleton'
 import { api, type QueuePr } from '@/lib/api'
@@ -325,6 +327,7 @@ function PrCard({ pr, merge, decision }: { pr: QueuePr; merge: boolean; decision
         )}
         <span className="ml-auto flex items-center gap-2">
           {pr.details_error && <Badge variant="outline">Details unavailable</Badge>}
+          <ReviewWithClaude pr={pr} />
           {merge ? (
             <MergePrDialog pr={pr} />
           ) : (
@@ -340,6 +343,38 @@ function PrCard({ pr, merge, decision }: { pr: QueuePr; merge: boolean; decision
         </span>
       </div>
     </div>
+  )
+}
+
+/** Opens this PR's existing review, or starts a headless Claude Code /pr-review on it. */
+function ReviewWithClaude({ pr }: { pr: QueuePr }) {
+  const navigate = useNavigate()
+  // One shared request for every card (same key as the Reviews page).
+  const reviews = useQuery({
+    queryKey: ['review-chats'],
+    queryFn: api.reviewChats,
+    refetchInterval: (q) =>
+      q.state.data?.some((c) => c.busy) ? 3000 : q.state.data?.some((c) => c.rereview_hours) ? 60_000 : false,
+  })
+  const start = useMutation({
+    mutationFn: () => api.startReviewChat(pr.url, `${pr.project_name} #${pr.number}: ${pr.title}`),
+    onSuccess: (chat) => navigate(`/reviews/${chat.id}`),
+    onError: (e) => toast.error(e.message),
+  })
+  // Newest first; one whose first turn never got a session isn't reopened by the API either.
+  const existing = reviews.data?.find((c) => c.pr_url === pr.url && (c.busy || c.session_id))
+  if (existing) {
+    return (
+      <Link to={`/reviews/${existing.id}`} className={buttonVariants({ size: 'xs', variant: 'outline' })}>
+        {existing.busy ? <Loader2 className="size-3 animate-spin" aria-hidden /> : <Sparkles className="size-3" aria-hidden />}
+        Open review
+      </Link>
+    )
+  }
+  return (
+    <Button size="xs" variant="outline" onClick={() => start.mutate()} disabled={start.isPending}>
+      <Sparkles className="size-3" aria-hidden /> Review with Claude
+    </Button>
   )
 }
 
