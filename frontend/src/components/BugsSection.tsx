@@ -119,17 +119,17 @@ export function BugsSection({ start, end, jiraConfigured }: { start: string; end
       <div className="grid gap-4 lg:grid-cols-3">
         <BugChart
           title="Created per day"
-          description="New bugs, by the day they were opened."
+          description="Bugs opened per day."
           data={b}
           field="created"
         />
         <BugChart
           title="Resolved per day"
-          description={`Fixes only: bugs closed as ${b ? notFixedList(b.not_fixed_resolutions) : '…'} leave the backlog but are not counted.`}
+          description={`Bugs fixed per day. Excludes ${b ? notFixedList(b.not_fixed_resolutions) : '…'}.`}
           data={b}
           field="resolved"
         />
-        <BugChart title="Open bugs" description="Backlog at the end of each day." data={b} field="open" />
+        <BugChart title="Open bugs" description="Open bugs at day’s end." data={b} field="open" />
       </div>
 
       {b && (

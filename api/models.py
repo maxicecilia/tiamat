@@ -138,6 +138,11 @@ class Release(SQLModel, table=True):
     # Derived from release notes with the same rules as `stats` (see GitHubService).
     is_failed: bool = False
     tickets: list = Field(default_factory=list, sa_column=Column(JSON, nullable=False))
+    # Jira keys in the commit messages since the previous release (None = not fetched yet).
+    # Splits shared projects between teams (see api/attribution.py).
+    commit_tickets: list[str] | None = Field(
+        default=None, sa_column=Column(JSON(none_as_null=True))
+    )
     # When lead time was last computed (None = not yet).
     enriched_at: datetime | None = None
 

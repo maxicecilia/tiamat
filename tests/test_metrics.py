@@ -133,3 +133,65 @@ def test_monthly_by_team(client, releases):
     assert [r["deploys"] for r in by_team["fnd"]] == [1, 1, 2]  # Sep, Oct, Nov
     assert [r["deploys"] for r in by_team["beta"]] == [0, 1, 0]
     assert client.get("/api/metrics", params={"team": "fnd"}).json()["monthly_by_team"] == {}
+
+
+def test_jira_keys():
+    from api.attribution import jira_keys
+
+    text = "S3-12 export (ML-4), utf-8 fix, s3-9, ABC-1x, S3-12 again"
+    assert jira_keys([text, "FND-7: cleanup"]) == ["S3-12", "ML-4", "FND-7"]
+
+
+@pytest.fixture
+def shared_repo(client, releases):
+    """acme/web is shared by beta (Jira ML) and fnd (Jira S3)."""
+    teams = {t["name"]: t for t in client.get("/api/teams").json()}
+    saved = {name: teams[name]["jira_projects"] for name in ("beta", "fnd")}
+    for name, keys in {"beta": ["ML"], "fnd": ["s3"]}.items():
+        client.patch(f"/api/teams/{teams[name]['id']}", json={"jira_projects": keys})
+    web = releases["acme/web"]
+    with Session(engine) as s:
+        for tag, day, commits, tickets in [
+            ("w-ml", 3, ["ML-1"], ["ML-1"]),
+            ("w-both", 4, ["S3-1", "ML-2"], ["S3-1", "ML-2", "OPS-9"]),
+            ("w-other", 5, ["OPS-1"], []),
+        ]:
+            r = _rel(web, tag, datetime(2026, 11, day, tzinfo=UTC), tickets=tickets)
+            r.commit_tickets = commits
+            s.add(r)
+        s.commit()
+    yield releases
+    for name, keys in saved.items():
+        client.patch(f"/api/teams/{teams[name]['id']}", json={"jira_projects": keys})
+
+
+def test_shared_repo_splits_releases_by_commit_tickets(client, shared_repo):
+    m = client.get("/api/metrics", params={"months": 3}).json()
+    teams = {t["team"]: t for t in m["teams"]}
+    # beta: w1 (no tickets -> every team), w-ml, w-both, w-other (no team's tickets).
+    assert teams["beta"]["deploys"] == 4
+    # fnd: its own 3 releases (a2, a1, k1) + w1, w-both, w-other.
+    assert teams["fnd"]["deploys"] == 6
+    assert m["summary"]["deploys"] == 7  # overall still counts each release once
+    # Tickets of a split release count only for their team: beta gets ML-1 and ML-2.
+    assert teams["beta"]["tickets"] == 2
+    assert teams["fnd"]["tickets"] == 3 + 1  # T-1, T-2, T-3 (fnd-only repos) + S3-1
+    assert [r["deploys"] for r in m["monthly_by_team"]["beta"]] == [0, 1, 3]
+
+    beta = client.get("/api/metrics", params={"team": "beta", "months": 3}).json()
+    assert beta["summary"]["deploys"] == 4
+    assert beta["summary"]["tickets"] == 2
+
+    rows = {r["tag"]: r for r in client.get("/api/releases", params={"team": "fnd"}).json()}
+    assert "w-ml" not in rows
+    assert rows["w-both"]["teams"] == ["beta", "fnd"]
+    assert rows["w-other"]["teams"] == ["beta", "fnd"]
+    every = {r["tag"]: r for r in client.get("/api/releases").json()}
+    assert every["w-ml"]["teams"] == ["beta"]
+
+
+def test_release_rows_follow_the_metrics_window(client, releases):
+    # "Last month" on Nov 18 is October only.
+    rows = client.get("/api/releases", params={"months": 1, "offset": 1}).json()
+    assert [r["tag"] for r in rows] == ["w1"]
+    assert rows[0]["teams"] == ["beta", "fnd"]
