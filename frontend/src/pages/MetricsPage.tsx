@@ -1,13 +1,15 @@
 import { useQuery } from '@tanstack/react-query'
-import { Info, RefreshCw } from 'lucide-react'
+import { CircleCheck, CircleX, Info, RefreshCw } from 'lucide-react'
 import { useState } from 'react'
 import { BugsSection } from '@/components/BugsSection'
 import { TeamChart, type TeamPoint } from '@/components/charts/TeamChart'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Skeleton } from '@/components/ui/skeleton'
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
 import { useReleaseSync } from '@/hooks/useReleaseSync'
-import { api, type Metrics, type MonthlyMetric, parseDate } from '@/lib/api'
+import { useTeamColors } from '@/hooks/useTeamColors'
+import { api, type Metrics, type MonthlyMetric, parseDate, type ReleaseRow } from '@/lib/api'
 import { formatDateTime, timeAgo } from '@/lib/time'
 import { cn } from '@/lib/utils'
 
@@ -75,6 +77,10 @@ export default function MetricsPage() {
   const metrics = useQuery({
     queryKey: ['metrics', months, offset],
     queryFn: () => api.metrics(months, offset),
+  })
+  const releases = useQuery({
+    queryKey: ['metrics', 'releases', months, offset],
+    queryFn: () => api.releases(months, offset),
   })
   const sync = useReleaseSync()
 
@@ -177,17 +183,19 @@ export default function MetricsPage() {
       <div className="grid gap-4 lg:grid-cols-3">
         <ChartCard
           title="Deploys"
-          description="Releases published per month. A project in several teams counts for each. The current month is lighter and marked “so far”."
+          description="Releases per month; this month so far."
         >
           {chart('deploys', { kind: 'bar', format: fmt.count, unit: 'deploys', integer: true })}
         </ChartCard>
-        <ChartCard title="Lead time for changes" description="Median days from the oldest commit to its release.">
+        <ChartCard title="Lead time for changes" description="Median days from first commit to release.">
           {chart('median_lead_time_days', { kind: 'line', format: fmt.days, axisFormat: fmt.axisDays, unit: 'median lead time' })}
         </ChartCard>
-        <ChartCard title="Change failure rate" description="Share of releases with [hotfix], [rollback], [revert] and similar markers.">
+        <ChartCard title="Change failure rate" description="Releases tagged [hotfix], [rollback], [revert] and similar.">
           {chart('change_failure_rate', { kind: 'bar', format: fmt.pct, axisFormat: fmt.axisPct, unit: 'of releases failed' })}
         </ChartCard>
       </div>
+
+      <ReleaseList rows={releases.data} error={releases.error} />
 
       <BugsSection {...rangeDays(range)} jiraConfigured={status?.jira} />
     </div>
@@ -218,6 +226,91 @@ function ChartCard({ title, description, children }: { title: string; descriptio
         <CardDescription>{description}</CardDescription>
       </CardHeader>
       <CardContent>{children}</CardContent>
+    </Card>
+  )
+}
+
+function ReleaseList({ rows, error }: { rows: ReleaseRow[] | undefined; error: Error | null }) {
+  const colorOf = useTeamColors()
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle>Releases</CardTitle>
+        <CardDescription>
+          Latest 50 in range. Shared repos split by the Jira keys in their commits.
+        </CardDescription>
+      </CardHeader>
+      <CardContent>
+        {error ? (
+          <p className="text-sm text-destructive">Could not load releases: {error.message}</p>
+        ) : !rows ? (
+          <Skeleton className="h-40" />
+        ) : rows.length === 0 ? (
+          <p className="text-sm text-muted-foreground">No releases in this range.</p>
+        ) : (
+          <Table>
+            <TableHeader>
+              <TableRow>
+                <TableHead>Released</TableHead>
+                <TableHead>Project</TableHead>
+                <TableHead>Release</TableHead>
+                <TableHead>Teams</TableHead>
+                <TableHead className="text-right">Lead time</TableHead>
+                <TableHead>Outcome</TableHead>
+                <TableHead className="text-right">Tickets</TableHead>
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              {rows.map((r) => (
+                <TableRow key={r.id}>
+                  <TableCell className="text-xs" title={formatDateTime(r.released_at)}>
+                    {timeAgo(r.released_at)}
+                  </TableCell>
+                  <TableCell className="font-medium">{r.project_name}</TableCell>
+                  <TableCell>
+                    {r.url ? (
+                      <a href={r.url} target="_blank" rel="noreferrer" className="font-mono text-xs hover:underline">
+                        {r.tag}
+                      </a>
+                    ) : (
+                      <span className="font-mono text-xs">{r.tag}</span>
+                    )}
+                  </TableCell>
+                  <TableCell>
+                    {r.teams.length ? (
+                      <div className="flex flex-wrap gap-x-3 gap-y-1">
+                        {r.teams.map((t) => (
+                          <span key={t} className="inline-flex items-center gap-1.5 text-xs">
+                            <span className="size-2 rounded-full" style={{ background: colorOf(t) }} aria-hidden />
+                            {t}
+                          </span>
+                        ))}
+                      </div>
+                    ) : (
+                      <span className="text-xs text-muted-foreground">—</span>
+                    )}
+                  </TableCell>
+                  <TableCell className="text-right text-xs tabular-nums">{orDash(r.lead_time_days, fmt.days)}</TableCell>
+                  <TableCell>
+                    {r.is_failed ? (
+                      <span className="inline-flex items-center gap-1 text-xs" style={{ color: 'var(--viz-critical)' }}>
+                        <CircleX className="size-3.5" aria-hidden /> Failure marker
+                      </span>
+                    ) : (
+                      <span className="inline-flex items-center gap-1 text-xs text-muted-foreground">
+                        <CircleCheck className="size-3.5" aria-hidden /> OK
+                      </span>
+                    )}
+                  </TableCell>
+                  <TableCell className="text-right text-xs tabular-nums" title={r.tickets.join(', ')}>
+                    {r.tickets.length}
+                  </TableCell>
+                </TableRow>
+              ))}
+            </TableBody>
+          </Table>
+        )}
+      </CardContent>
     </Card>
   )
 }

@@ -193,7 +193,7 @@ export type Metrics = {
   projects: number
   summary: MetricSummary & { deploys_last_30_days: number; tickets_last_30_days: number }
   monthly: MonthlyMetric[]
-  /** Per team (only when not filtered by team); a project in several teams counts for each. */
+  /** Per team (only when not filtered by team); a shared project's release counts for each team whose Jira keys appear in its commits. */
   monthly_by_team: Record<string, MonthlyMetric[]>
   teams: (MetricSummary & { team: string; projects: number })[]
   by_project: (MetricSummary & {
@@ -216,6 +216,8 @@ export type ReleaseRow = {
   lead_time_days: number | null
   is_failed: boolean
   tickets: string[]
+  /** Teams this release counts for (shared projects are split by commit Jira keys). */
+  teams: string[]
 }
 
 export type BugSummary = {
@@ -431,9 +433,9 @@ export const api = {
   syncReleases: (months = 6) =>
     request<SyncRun>(`/releases/sync?months=${months}`, { method: 'POST' }),
   metrics: (months: number, offset = 0) => request<Metrics>(`/metrics?months=${months}&offset=${offset}`),
-  releases: (months: number, team: string | null, limit = 50) =>
+  releases: (months: number, offset = 0, team: string | null = null, limit = 50) =>
     request<ReleaseRow[]>(
-      `/releases?months=${months}&limit=${limit}${team ? `&team=${encodeURIComponent(team)}` : ''}`,
+      `/releases?months=${months}&offset=${offset}&limit=${limit}${team ? `&team=${encodeURIComponent(team)}` : ''}`,
     ),
   latestReleaseSync: () => request<SyncRun | null>('/releases/sync/latest'),
   /** Calendar window in UTC days, `YYYY-MM-DD`; the server caps `end` at today. */

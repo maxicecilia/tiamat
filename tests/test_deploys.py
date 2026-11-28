@@ -20,6 +20,7 @@ class FakeGitHub:
         self.releases = {}
         self.compares = []
         self.commit_dates = {}
+        self.commit_messages = {}
 
     def install(self, monkeypatch):
         monkeypatch.setattr(gh, "is_configured", lambda: True)
@@ -28,7 +29,7 @@ class FakeGitHub:
         monkeypatch.setattr(gh, "get_run", lambda repo, run_id: self.runs[run_id])
         monkeypatch.setattr(gh, "list_dispatch_runs", self.list_runs)
         monkeypatch.setattr(gh, "list_releases_since", self.list_releases)
-        monkeypatch.setattr(gh, "oldest_commit_date", self.oldest_commit)
+        monkeypatch.setattr(gh, "release_range", self.release_range)
         monkeypatch.setattr(gh, "token_login", lambda repo: "tiamat-bot")
 
     def dispatch(self, repo, workflow_id, ref, inputs):
@@ -51,12 +52,12 @@ class FakeGitHub:
     def list_runs(self, repo, workflow_id, branch, created_after):
         return list(self.runs.values())
 
-    def oldest_commit(self, repo, base, head):
+    def release_range(self, repo, base, head):
         self.compares.append((repo, base, head))
         value = self.commit_dates.get((repo, head))
         if isinstance(value, Exception):
             raise value
-        return value
+        return value, self.commit_messages.get((repo, head), [])
 
     def list_releases(self, repo, since):
         if repo in self.releases and isinstance(self.releases[repo], Exception):
@@ -336,6 +337,9 @@ def test_release_sync_enriches_and_reports_errors(client, fake_gh):
         "acme/web": gh.GitHubError("Not Found", 404),
     }
     fake_gh.commit_dates = {("acme/api", "1.2.0"): datetime(2026, 11, 8, 10, tzinfo=UTC)}
+    fake_gh.commit_messages = {
+        ("acme/api", "1.2.0"): ["S3-12 add export\n\nRefs ML-4", "chore: utf-8 fix", "S3-12 tweak"]
+    }
     run = _sync(client)
     assert run["status"] == "partial"
     assert run["details"]["added"] == 2
@@ -348,6 +352,7 @@ def test_release_sync_enriches_and_reports_errors(client, fake_gh):
     assert rows["1.2.0"].tickets == ["ABC-1", "ABC-2"]
     assert rows["1.2.0"].is_failed is True
     assert rows["1.2.0"].lead_time_hours == 48.0
+    assert rows["1.2.0"].commit_tickets == ["S3-12", "ML-4"]
     assert rows["1.1.0"].is_failed is False
     assert rows["1.1.0"].lead_time_hours is None
 

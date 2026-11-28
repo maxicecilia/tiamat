@@ -2,10 +2,11 @@
 
 For each release this stores what `stats` computes on the fly:
 - tickets and the failed-deployment flag, parsed from the release notes, and
-- lead time: from the oldest commit since the previous release to the release.
+- lead time: from the oldest commit since the previous release to the release, and
+- the Jira keys in those commits' messages (splits shared projects between teams).
 
-Lead time costs one GitHub compare call per release, so it is computed once and
-kept (`enriched_at`).
+Both come from one GitHub compare call per release, so they are computed once and
+kept (`enriched_at`, `commit_tickets`).
 """
 
 import logging
@@ -17,6 +18,7 @@ from itertools import pairwise
 from sqlalchemy.exc import IntegrityError
 from sqlmodel import Session, col, select
 
+from api.attribution import jira_keys
 from api.models import Project, Release, SyncRun, utcnow
 from services import github_api as gh
 from services.github import GitHubService
@@ -67,6 +69,7 @@ def _upsert(session: Session, project_id: int, releases: list[dict]) -> int:
             # Re-created tag: its lead time (and pairing) must be recomputed.
             release.enriched_at = None
             release.lead_time_hours = None
+            release.commit_tickets = None
         release.created_at = new_created
         release.tickets = GitHubService.extract_tickets(body)
         release.is_failed = GitHubService.is_failed_deployment(body)
@@ -84,7 +87,8 @@ def _fetch(repo: str, since: datetime):
 def _lead_time_jobs(
     session: Session, synced: list[tuple[int, str]]
 ) -> list[tuple[int, str, str, str]]:
-    """(release_id, repo, previous_tag, tag) for releases whose lead time is not known yet."""
+    """(release_id, repo, previous_tag, tag) for releases not enriched yet: no lead time
+    or no commit tickets (releases stored before commit tickets existed)."""
     jobs = []
     for project_id, repo in synced:
         releases = sorted(
@@ -92,7 +96,7 @@ def _lead_time_jobs(
             key=sort_key,
         )
         for previous, current in pairwise(releases):
-            if current.enriched_at is None:
+            if current.enriched_at is None or current.commit_tickets is None:
                 jobs.append((current.id, repo, previous.tag, current.tag))
         # The oldest stored release has no previous one, so it gets no lead time; if an
         # older release is fetched later (a longer window) it is computed then.
@@ -102,9 +106,10 @@ def _lead_time_jobs(
 def _compute_lead_time(job):
     release_id, repo, previous_tag, tag = job
     try:
-        return release_id, gh.oldest_commit_date(repo, previous_tag, tag), None
+        oldest, messages = gh.release_range(repo, previous_tag, tag)
+        return release_id, oldest, jira_keys(messages), None
     except Exception as exc:  # noqa: BLE001
-        return release_id, None, str(exc)
+        return release_id, None, None, str(exc)
 
 
 _start_lock = threading.Lock()
@@ -186,7 +191,7 @@ def _sync(session: Session, targets: list[tuple[int, str]], since: datetime) -> 
         else {}
     )
     enriched, lead_errors, first_error = 0, 0, None
-    for n, (release_id, oldest, error) in enumerate(results, 1):
+    for n, (release_id, oldest, keys, error) in enumerate(results, 1):
         release = rows.get(release_id)
         if release is None:
             continue  # deleted during the sync
@@ -199,6 +204,7 @@ def _sync(session: Session, targets: list[tuple[int, str]], since: datetime) -> 
             release.lead_time_hours = round(
                 (release_time(release) - _aware(oldest)).total_seconds() / 3600, 2
             )
+        release.commit_tickets = keys
         release.enriched_at = utcnow()
         session.add(release)
         enriched += 1

@@ -153,7 +153,7 @@ export function ProjectSheet({ open, onOpenChange, project }: Props) {
               />
             </Field>
 
-            <Field label="Teams" htmlFor="teams" hint="A project can belong to several teams.">
+            <Field label="Teams" htmlFor="teams" hint="A project can belong to several teams; its releases are split by the Jira keys in their commits.">
               <TagInput
                 id="teams"
                 placeholder="Add a team and press Enter"

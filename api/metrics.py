@@ -6,15 +6,19 @@
   ([hotfix], [rollback], [revert], ...).
 - Tickets: unique [ABC-123] references in release notes.
 
-A project in several teams counts toward each of them.
+A project with one team counts toward it. A project shared by several teams splits
+its releases by the Jira keys in their commits (see api/attribution.py): a release
+with S3 and ML tickets counts for both teams, and in each only that team's tickets.
 """
 
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from statistics import median
 
 from sqlmodel import Session, select
 
-from api.models import Project, Release, utcnow
+from api.attribution import release_teams, team_tickets
+from api.models import Project, Release, Team, utcnow
 from api.releases import release_time, sort_key
 
 
@@ -44,10 +48,16 @@ def elapsed_months(starts: list[datetime], now: datetime) -> float:
     return (len(starts) - 1) + (now - current) / (nxt - current)
 
 
-def summarize(releases: list[Release], months: float) -> dict:
+def _all_tickets(release: Release) -> int:
+    return len(release.tickets)
+
+
+def summarize(
+    releases: list[Release], months: float, tickets_of: Callable[[Release], int] = _all_tickets
+) -> dict:
     deploys = len(releases)
     failures = sum(1 for r in releases if r.is_failed)
-    tickets = sum(len(r.tickets) for r in releases)
+    tickets = sum(tickets_of(r) for r in releases)
     lead_days = [r.lead_time_hours / 24 for r in releases if r.lead_time_hours is not None]
     return {
         "deploys": deploys,
@@ -72,17 +82,47 @@ MONTHLY_KEYS = (
 )
 
 
-def monthly_rows(releases: list[Release], starts: list[datetime], now: datetime) -> list[dict]:
+def monthly_rows(
+    releases: list[Release],
+    starts: list[datetime],
+    now: datetime,
+    tickets_of: Callable[[Release], int] = _all_tickets,
+) -> list[dict]:
     rows = []
     for start in starts:
         end = next_month(start)
         bucket = [r for r in releases if start <= release_time(r) < end]
-        row = summarize(bucket, 1)
+        row = summarize(bucket, 1, tickets_of)
         rows.append(
             {"month": start.strftime("%Y-%m"), "partial": end > now}
             | {k: row[k] for k in MONTHLY_KEYS}
         )
     return rows
+
+
+class Attribution:
+    """Which teams each release counts for, and how many of its tickets are theirs."""
+
+    def __init__(self, projects: list[Project]):
+        self.teams_of: dict[int, list[Team]] = {p.id: list(p.teams) for p in projects}
+        self._cache: dict[int, list[str]] = {}
+
+    def team_names(self, project_id: int) -> list[str]:
+        return sorted(t.name for t in self.teams_of[project_id])
+
+    def teams(self, release: Release) -> list[str]:
+        if release.id not in self._cache:
+            teams = release_teams(release, self.teams_of[release.project_id])
+            self._cache[release.id] = sorted(t.name for t in teams)
+        return self._cache[release.id]
+
+    def tickets_for(self, team: str) -> Callable[[Release], int]:
+        def count(release: Release) -> int:
+            teams = self.teams_of[release.project_id]
+            mine = next((t for t in teams if t.name == team), None)
+            return team_tickets(release, mine, teams) if mine else len(release.tickets)
+
+        return count
 
 
 def compute(session: Session, months: int = 6, team: str | None = None, offset: int = 0) -> dict:
@@ -92,9 +132,9 @@ def compute(session: Session, months: int = 6, team: str | None = None, offset: 
     window_start, window_end = starts[0], next_month(starts[-1])
 
     projects = session.exec(select(Project).where(Project.archived.is_(False))).all()
-    teams_of = {p.id: sorted(t.name for t in p.teams) for p in projects}
+    attribution = Attribution(projects)
     if team:
-        projects = [p for p in projects if team in teams_of[p.id]]
+        projects = [p for p in projects if team in attribution.team_names(p.id)]
     ids = {p.id for p in projects}
 
     releases = (
@@ -106,12 +146,17 @@ def compute(session: Session, months: int = 6, team: str | None = None, offset: 
         if ids
         else []
     )
+    tickets_of = _all_tickets
+    if team:
+        # Releases of shared projects count only when they carry the team's tickets.
+        releases = [r for r in releases if team in attribution.teams(r)]
+        tickets_of = attribution.tickets_for(team)
 
     span = elapsed_months(starts, now)
     last_30 = [r for r in releases if release_time(r) >= now - timedelta(days=30)]
-    summary = summarize(releases, span) | {
+    summary = summarize(releases, span, tickets_of) | {
         "deploys_last_30_days": len(last_30),
-        "tickets_last_30_days": sum(len(r.tickets) for r in last_30),
+        "tickets_last_30_days": sum(tickets_of(r) for r in last_30),
     }
 
     by_project = []
@@ -122,21 +167,24 @@ def compute(session: Session, months: int = 6, team: str | None = None, offset: 
                 "project_id": p.id,
                 "name": p.name,
                 "repo": p.repo,
-                "teams": teams_of[p.id],
+                "teams": attribution.team_names(p.id),
                 "starred": p.starred,
             }
-            | summarize(mine, span)
+            | summarize(mine, span, tickets_of)
         )
 
     by_team = []
     monthly_by_team = {}
     if not team:
-        names = sorted({t for ts in teams_of.values() for t in ts})
+        names = sorted({t for p in projects for t in attribution.team_names(p.id)})
         for name in names:
-            member_ids = {pid for pid, ts in teams_of.items() if name in ts}
-            mine = [r for r in releases if r.project_id in member_ids]
-            by_team.append({"team": name, "projects": len(member_ids)} | summarize(mine, span))
-            monthly_by_team[name] = monthly_rows(mine, starts, now)
+            member_ids = {p.id for p in projects if name in attribution.team_names(p.id)}
+            mine = [r for r in releases if name in attribution.teams(r)]
+            counter = attribution.tickets_for(name)
+            by_team.append(
+                {"team": name, "projects": len(member_ids)} | summarize(mine, span, counter)
+            )
+            monthly_by_team[name] = monthly_rows(mine, starts, now, counter)
 
     return {
         "months": months,
@@ -148,24 +196,29 @@ def compute(session: Session, months: int = 6, team: str | None = None, offset: 
         "generated_at": now,
         "projects": len(projects),
         "summary": summary,
-        "monthly": monthly_rows(releases, starts, now),
-        # A project in several teams counts toward each of them.
+        "monthly": monthly_rows(releases, starts, now, tickets_of),
+        # A release of a shared project counts for each team whose tickets it carries.
         "monthly_by_team": monthly_by_team,
         "teams": by_team,
         "by_project": by_project,
     }
 
 
-def release_rows(session: Session, months: int, team: str | None, limit: int) -> list[dict]:
-    window_start = month_starts(months, utcnow())[0]
-    projects = {p.id: p for p in session.exec(select(Project).where(Project.archived.is_(False)))}
-    if team:
-        projects = {pid: p for pid, p in projects.items() if team in {t.name for t in p.teams}}
+def release_rows(
+    session: Session, months: int, team: str | None, limit: int, offset: int = 0
+) -> list[dict]:
+    """Newest releases in the same calendar window as `compute`."""
+    starts = month_starts(months, utcnow(), offset)
+    window_start, window_end = starts[0], next_month(starts[-1])
+    all_projects = session.exec(select(Project).where(Project.archived.is_(False))).all()
+    attribution = Attribution(all_projects)
+    projects = {p.id: p for p in all_projects if not team or team in attribution.team_names(p.id)}
     rows = (
         [
             r
             for r in session.exec(select(Release).where(Release.project_id.in_(list(projects))))
-            if release_time(r) >= window_start
+            if window_start <= release_time(r) < window_end
+            and (not team or team in attribution.teams(r))
         ]
         if projects
         else []
@@ -185,6 +238,8 @@ def release_rows(session: Session, months: int, team: str | None, limit: int) ->
             else None,
             "is_failed": r.is_failed,
             "tickets": r.tickets,
+            # Teams this release counts for (shared projects split by commit tickets).
+            "teams": attribution.teams(r),
         }
         for r in rows[:limit]
     ]

@@ -137,12 +137,18 @@ def test_list_releases_since_stops_at_cutoff(calls):
     assert len(log) == 1
 
 
-def test_oldest_commit_date(calls):
+def test_release_range(calls):
     _, queue = calls
-    queue.append(Resp(200, {"commits": [{"commit": {"author": {"date": "2026-11-01T09:00:00Z"}}}]}))
-    assert gh.oldest_commit_date("acme/api", "1.0", "1.1").day == 1
+    commits = [
+        {"commit": {"author": {"date": "2026-11-01T09:00:00Z"}, "message": "S3-1 first"}},
+        {"commit": {"author": {"date": "2026-11-02T09:00:00Z"}, "message": "ML-2 second"}},
+    ]
+    queue.append(Resp(200, {"commits": commits}))
+    oldest, messages = gh.release_range("acme/api", "1.0", "1.1")
+    assert oldest.day == 1
+    assert messages == ["S3-1 first", "ML-2 second"]
     queue.append(Resp(404, {"message": "Not Found"}))
-    assert gh.oldest_commit_date("acme/api", "gone", "1.1") is None
+    assert gh.release_range("acme/api", "gone", "1.1") == (None, [])
 
 
 def test_create_pull_request_falls_back_to_existing(calls):

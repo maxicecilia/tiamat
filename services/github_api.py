@@ -184,18 +184,23 @@ def list_releases_since(repo: str, since: datetime, max_pages: int = 10) -> list
     return found
 
 
-def oldest_commit_date(repo: str, base: str, head: str) -> datetime | None:
-    """Author date of the oldest commit in base...head (lead time for changes)."""
+def release_range(repo: str, base: str, head: str) -> tuple[datetime | None, list[str]]:
+    """Commits in base...head: (author date of the oldest one, every commit message).
+
+    The date is the start of lead time for changes; the messages carry the Jira keys
+    that split a shared project between teams. A deleted tag gives (None, []).
+    """
     try:
         data = _get_json(repo, f"repos/{repo}/compare/{base}...{head}")
     except GitHubError as exc:
         if exc.status == 404:
-            return None  # tag deleted or unrelated histories
+            return None, []  # tag deleted or unrelated histories
         raise
     commits = data.get("commits") or []
+    messages = [(c.get("commit") or {}).get("message") or "" for c in commits]
     if not commits:
-        return None
-    return parse_time(commits[0].get("commit", {}).get("author", {}).get("date"))
+        return None, messages
+    return parse_time(commits[0].get("commit", {}).get("author", {}).get("date")), messages
 
 
 def compare_branches(repo: str, base: str, head: str, max_commits: int = 50) -> dict:
