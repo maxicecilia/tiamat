@@ -19,3 +19,9 @@ data/
 .enjoy-logs/
 design-drafts/
 presets.json
+
+# macOS Finder metadata, in any folder
+.DS_Store
+
+# oh-my-claudecode local state
+.omc/
