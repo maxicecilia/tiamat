@@ -5,9 +5,16 @@ services:
     ports:
       # localhost only: the API has no auth and the container holds your tokens.
       - "127.0.0.1:${TIAMAT_PORT:-8000}:8000"
+    # Claude Code's Bash sandbox (bubblewrap) needs to create namespaces in the container.
+    security_opt:
+      - seccomp=unconfined
     env_file:
       - path: .env
         required: false
     volumes:
       - ./data:/data
+      # Reviews: Claude Code's sessions survive rebuilds; your skills (pr-review) read-only.
+      # Login comes from CLAUDE_CODE_OAUTH_TOKEN in .env (`claude setup-token`).
+      - ./data/claude-home:/root/.claude
+      - ${HOME}/.claude/skills:/root/.claude/skills:ro
     restart: unless-stopped

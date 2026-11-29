@@ -14,14 +14,14 @@ def emit(event):
     print(json.dumps({"session_id": session, "parent_tool_use_id": None, **event}), flush=True)
 
 
-if os.getenv("FAKE_CLAUDE_FAIL"):
+if os.getenv("FAKE_MODE") == "fail":
     print("Not logged in", file=sys.stderr)
     sys.exit(1)
-if os.getenv("FAKE_CLAUDE_STDERR"):
+if os.getenv("FAKE_MODE") == "stderr":
     sys.stderr.write("x" * 1_000_000)
     sys.stderr.flush()
 emit({"type": "system", "subtype": "init"})
-if os.getenv("FAKE_CLAUDE_HANG"):
+if os.getenv("FAKE_MODE") == "hang":
     time.sleep(60)
 emit(
     {

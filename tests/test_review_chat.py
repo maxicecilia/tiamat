@@ -1,3 +1,4 @@
+import json
 import sys
 import time
 from datetime import UTC, datetime, timedelta
@@ -18,17 +19,32 @@ pr: dict = {}  # what the fake GitHub says about PR, per test
 @pytest.fixture(autouse=True)
 def fake_claude(monkeypatch, tmp_path):
     script = tmp_path / "claude"
-    script.write_text(f'#!/bin/sh\nexec {sys.executable} {FAKE} "$@"\n')
+    # claude gets a scrubbed environment, so the fake's mode travels in a file instead.
+    mode = tmp_path / "mode"
+    script.write_text(
+        f'#!/bin/sh\nexport FAKE_MODE="$(cat {mode} 2>/dev/null)"\nexec {sys.executable} {FAKE} "$@"\n'
+    )
     script.chmod(0o755)
     monkeypatch.setenv("TIAMAT_CLAUDE_BIN", str(script))
     monkeypatch.setenv("ANTHROPIC_API_KEY", "must-not-leak")
     review_chat._chats.clear()
+    fake_mode.path = mode
     pr.update(state="open", approved=False, head_sha="sha-1")
     monkeypatch.setattr(review_chat, "pr_status", lambda url: dict(pr))
     monkeypatch.setattr(review_chat.gh, "is_configured", lambda: True)
     with Session(engine) as session:
         session.exec(delete(ReviewChat))
         session.commit()
+
+
+class fake_mode:
+    """How the fake claude behaves this test: hang, fail, stderr, or normal ("")."""
+
+    path: Path
+
+    @classmethod
+    def set(cls, mode: str) -> None:
+        cls.path.write_text(mode)
 
 
 def wait_idle(client, chat_id):
@@ -87,7 +103,7 @@ def test_cross_site_post_is_refused(client):
 
 
 def test_stop_kills_the_turn(client, monkeypatch):
-    monkeypatch.setenv("FAKE_CLAUDE_HANG", "1")
+    fake_mode.set("hang")
     chat = client.post("/api/review-chats", json={"pr_url": PR}).json()
     client.post(f"/api/review-chats/{chat['id']}/stop")
     chat = wait_idle(client, chat["id"])
@@ -95,17 +111,17 @@ def test_stop_kills_the_turn(client, monkeypatch):
 
 
 def test_failed_first_turn_is_not_reused(client, monkeypatch):
-    monkeypatch.setenv("FAKE_CLAUDE_FAIL", "1")
+    fake_mode.set("fail")
     first = client.post("/api/review-chats", json={"pr_url": PR}).json()
     first = wait_idle(client, first["id"])
     assert first["items"][-1]["kind"] == "error"
-    monkeypatch.delenv("FAKE_CLAUDE_FAIL")
+    fake_mode.set("")
     again = client.post("/api/review-chats", json={"pr_url": PR}).json()
     assert again["id"] != first["id"]
 
 
 def test_noisy_stderr_does_not_hang(client, monkeypatch):
-    monkeypatch.setenv("FAKE_CLAUDE_STDERR", "1")
+    fake_mode.set("stderr")
     chat = client.post("/api/review-chats", json={"pr_url": PR}).json()
     chat = wait_idle(client, chat["id"])
     assert chat["items"][-1]["kind"] == "assistant"
@@ -147,7 +163,7 @@ def test_turn_cut_off_by_a_crash_is_marked_interrupted(client):
 
 
 def test_shutdown_records_the_interruption(client, monkeypatch):
-    monkeypatch.setenv("FAKE_CLAUDE_HANG", "1")
+    fake_mode.set("hang")
     chat = client.post("/api/review-chats", json={"pr_url": PR}).json()
     client.portal.call(review_chat.shutdown)
     with Session(engine) as session:
@@ -335,8 +351,40 @@ def test_subscription_login_is_used_not_an_api_key():
     assert "ANTHROPIC_API_KEY" not in review_chat._env()
 
 
+def test_session_gets_only_what_claude_and_gh_need(monkeypatch):
+    monkeypatch.setenv("SLACK_BOT_TOKEN", "xoxb-secret")
+    monkeypatch.setenv("JIRA_TOKEN", "jira-secret")
+    monkeypatch.setenv("GITHUB_TOKEN", "org-token")
+    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "claude-token")
+    env = review_chat._env()
+    assert "SLACK_BOT_TOKEN" not in env and "JIRA_TOKEN" not in env
+    assert env["GH_TOKEN"] == "org-token"
+    assert env["CLAUDE_CODE_OAUTH_TOKEN"] == "claude-token"
+    monkeypatch.setenv("TIAMAT_REVIEW_GH_TOKEN", "read-only")
+    assert review_chat._env()["GH_TOKEN"] == "read-only"
+
+
+def test_bash_runs_sandboxed_and_files_stay_in_the_review_folder():
+    chat = review_chat.Chat(id="c", pr_url=PR, title="", created_at=datetime.now(UTC))
+    cmd = review_chat._command(chat, "hi")
+    sandbox = json.loads(cmd[cmd.index("--settings") + 1])["sandbox"]
+    assert sandbox["enabled"] and sandbox["failIfUnavailable"]
+    assert sandbox["allowUnsandboxedCommands"] is False
+    assert "api.github.com" in sandbox["network"]["allowedDomains"]
+    assert f"Write(/{review_chat.workdir()}/c/**)" in cmd
+    assert "Write" not in cmd and "Edit" not in cmd  # never everywhere
+
+
 def test_missing_claude_is_503(client, monkeypatch):
     monkeypatch.setenv("TIAMAT_CLAUDE_BIN", "")
     monkeypatch.setattr(review_chat.shutil, "which", lambda _: None)
     res = client.post("/api/review-chats", json={"pr_url": PR})
     assert res.status_code == 503
+
+
+def test_docker_without_a_claude_token_explains_setup_token(client, monkeypatch):
+    monkeypatch.setenv("TIAMAT_IN_DOCKER", "1")
+    monkeypatch.delenv("CLAUDE_CODE_OAUTH_TOKEN", raising=False)
+    res = client.post("/api/review-chats", json={"pr_url": PR})
+    assert res.status_code == 503
+    assert "claude setup-token" in res.json()["detail"]

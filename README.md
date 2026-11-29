@@ -149,6 +149,14 @@ docker compose up --build
 ```
 Open http://localhost:8000 (bound to localhost only, because the API has no auth). The database is saved to `./data/tiamat.db`, and `.env` is passed to the container if it exists. Set `TIAMAT_PORT` to use a different port.
 
+Reviews run Claude Code inside the container, on your Claude subscription. The container can't read your Mac's Keychain login, so create a long-lived token once and add it to `.env`:
+```bash
+claude setup-token                  # prints a token
+echo 'CLAUDE_CODE_OAUTH_TOKEN=<token>' >> .env
+docker compose up -d
+```
+Your `~/.claude/skills` (where `pr-review` lives) is mounted read-only, and Claude's sessions are kept in `./data/claude-home`.
+
 ### Run for development
 ```bash
 uv run uvicorn api.main:app --reload       # API on :8000

@@ -28,9 +28,10 @@ from services import github_api as gh
 
 log = logging.getLogger("tiamat.review_chat")
 
-# Read-only by design: the review gathers context and briefs you; it never edits files,
-# merges or approves. PR text is untrusted input, so nothing here may write to GitHub,
-# write files or send data out. Anything not allowed is denied in headless mode.
+# PR text is untrusted input. Claude may read anything, write only inside its review
+# folder, and run Bash only inside Claude Code's sandbox (writes limited to that folder,
+# network limited to GitHub). It never gets your other secrets (see _env), and these
+# rules keep it from writing to GitHub through gh or fetching other sites.
 ALLOWED_TOOLS = [
     "Read",
     "Grep",
@@ -50,8 +51,6 @@ ALLOWED_TOOLS = [
     "mcp__claude_ai_Atlassian_MCP__searchJiraIssuesUsingJql",
 ]
 DISALLOWED_TOOLS = [
-    "Edit",
-    "Write",
     "NotebookEdit",
     "WebFetch",
     "WebSearch",
@@ -64,6 +63,14 @@ DISALLOWED_TOOLS = [
     "Bash(gh api *--raw-field*)",
     "Bash(gh api *--input*)",
     "Bash(gh api graphql*)",
+    "Bash(gh pr merge*)",
+    "Bash(gh pr review*)",
+    "Bash(gh pr comment*)",
+    "Bash(gh pr close*)",
+    "Bash(gh pr edit*)",
+    "Bash(gh issue*)",
+    "Bash(gh gist*)",
+    "Bash(gh auth*)",
     "Read(~/.ssh/**)",
     "Read(~/.aws/**)",
     "Read(~/.config/**)",
@@ -71,6 +78,23 @@ DISALLOWED_TOOLS = [
     "Read(**/.env)",
     "Read(**/.env.*)",
 ]
+GITHUB_DOMAINS = ["github.com", "api.github.com", "codeload.github.com"]
+
+
+def _sandbox_settings() -> str:
+    settings = {
+        "enabled": True,
+        "autoAllowBashIfSandboxed": True,
+        # Never fall back to running Bash unsandboxed.
+        "failIfUnavailable": True,
+        "allowUnsandboxedCommands": False,
+        "network": {"allowedDomains": GITHUB_DOMAINS},
+    }
+    if os.getenv("TIAMAT_IN_DOCKER") == "1":
+        # Docker masks /proc, so bubblewrap can't mount its own (needs seccomp=unconfined).
+        settings["enableWeakerNestedSandbox"] = True
+    return json.dumps({"sandbox": settings})
+
 
 # "posted" / "approved": a comment or approval you published from the chat; text is its URL.
 ItemKind = Literal["user", "assistant", "tool", "error", "posted", "approved"]
@@ -113,7 +137,7 @@ class Chat:
             "title": self.title,
             "created_at": self.created_at.isoformat(),
             "session_id": self.session_id,
-            "cwd": workdir(),
+            "cwd": chat_dir(self),
             "busy": self.busy,
             "rereview_hours": self.rereview_hours,
             "next_rereview_at": self.next_rereview_at.isoformat()
@@ -151,7 +175,17 @@ class ChatBusy(RuntimeError):
 def claude_bin() -> str:
     path = os.getenv("TIAMAT_CLAUDE_BIN") or shutil.which("claude")
     if not path:
-        raise ClaudeUnavailable("Claude Code (`claude`) is not installed or not on PATH")
+        raise ClaudeUnavailable(
+            "Claude Code (`claude`) is not installed or not on PATH. In Docker, rebuild the "
+            "image (`docker compose up --build`)."
+        )
+    # On a Mac the Claude login lives in the Keychain, which a container can't read.
+    if os.getenv("TIAMAT_IN_DOCKER") == "1" and not os.getenv("CLAUDE_CODE_OAUTH_TOKEN"):
+        raise ClaudeUnavailable(
+            "Claude Code isn't logged in inside Docker: run `claude setup-token` on your "
+            "machine, put the token in .env as CLAUDE_CODE_OAUTH_TOKEN=..., then "
+            "`docker compose up -d`."
+        )
     return path
 
 
@@ -432,8 +466,13 @@ def _command(chat: Chat, prompt: str) -> list[str]:
         # Explicit so a permissive defaultMode in the user's settings can't widen ALLOWED_TOOLS.
         "--permission-mode",
         "default",
+        "--settings",
+        _sandbox_settings(),
         "--allowedTools",
         *ALLOWED_TOOLS,
+        # Files only in the review folder (scratch diffs, notes); `//` = absolute path.
+        f"Write(/{chat_dir(chat)}/**)",
+        f"Edit(/{chat_dir(chat)}/**)",
         "--disallowedTools",
         *DISALLOWED_TOOLS,
     ]
@@ -442,18 +481,32 @@ def _command(chat: Chat, prompt: str) -> list[str]:
     return cmd
 
 
+_ENV_KEEP = {"PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "TERM", "TMPDIR", "TZ"}
+_ENV_KEEP_PREFIXES = ("LC_", "XDG_", "CLAUDE_CODE_", "SSL_CERT_", "NODE_EXTRA_CA_CERTS")
+
+
 def _env() -> dict[str, str]:
-    # An API key in the environment (e.g. from .env) would bill the API instead of
-    # the user's Claude subscription login.
+    """Only what claude and gh need. Not the rest of .env (Slack, Jira, AWS...), since
+    sandboxed Bash can read its environment; and no API key, which would bill the API
+    instead of your Claude subscription."""
     env = {
-        k: v
-        for k, v in os.environ.items()
-        if k not in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN")
+        k: v for k, v in os.environ.items() if k in _ENV_KEEP or k.startswith(_ENV_KEEP_PREFIXES)
     }
-    # Optional read-only token, so even a permissions gap can't write to GitHub.
-    if token := os.getenv("TIAMAT_REVIEW_GH_TOKEN"):
+    # A read-only token here means nothing in the session can write to GitHub at all.
+    if token := os.getenv("TIAMAT_REVIEW_GH_TOKEN") or os.getenv("GITHUB_TOKEN"):
         env["GH_TOKEN"] = token
     return env
+
+
+def chat_dir(chat: "Chat") -> str:
+    """Each review's own folder, so one PR's scratch files (diffs, notes) never mix with
+    another's. Claude finds a session to resume only from the folder it started in, so
+    reviews begun before per-review folders keep the shared one."""
+    own = Path(workdir()) / chat.id
+    if chat.session_id and not own.is_dir():
+        return workdir()
+    own.mkdir(parents=True, exist_ok=True)
+    return str(own)
 
 
 def workdir() -> str:
@@ -472,7 +525,7 @@ async def _run_turn(chat: Chat, prompt: str) -> None:
     try:
         proc = await asyncio.create_subprocess_exec(
             *_command(chat, prompt),
-            cwd=workdir(),
+            cwd=chat_dir(chat),
             env=_env(),
             stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
