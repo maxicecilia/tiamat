@@ -85,7 +85,7 @@ export default function ReviewChatPage() {
     <div className="mx-auto flex max-w-4xl flex-col gap-4">
       <div className="flex flex-col gap-1">
         <BackLink />
-        <h1 className="text-xl font-semibold">{title || 'PR review'}</h1>
+        <h1 className="text-lg font-semibold">{title || 'PR review'}</h1>
         <p className="flex flex-wrap items-center gap-x-3 text-xs text-muted-foreground">
           <a href={pr_url} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1 hover:underline">
             {pr_url} <ExternalLink className="size-3" aria-hidden />
@@ -254,13 +254,13 @@ function ChatItem({ item, chatId, prUrl, streaming }: ChatItemProps) {
   }
   if (item.kind === 'user') {
     return (
-      <div className="ml-auto max-w-[80%] rounded-xl bg-primary/15 px-4 py-3 text-sm">
+      <div className="ml-auto max-w-[80%] rounded-xl bg-primary/15 px-3.5 py-2.5 text-sm">
         <p className="whitespace-pre-wrap">{item.text}</p>
       </div>
     )
   }
   return (
-    <div className="rounded-xl border bg-card px-4 py-3 text-sm text-card-foreground shadow-xs">
+    <div className="rounded-xl border bg-card px-3.5 py-2.5 text-card-foreground shadow-xs">
       <ChatMarkdown text={item.text} />
       {!streaming && item.text.trim() && (
         <div className="mt-2 flex justify-end border-t border-dashed pt-2">

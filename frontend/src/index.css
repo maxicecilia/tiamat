@@ -7,6 +7,15 @@
 
 @custom-variant dark (&:is(.dark *));
 
+/* Compact type scale: normal text (text-sm, and the page default) is 12px, small print
+   (text-xs) 11px. Headings keep their sizes. */
+@theme {
+  --text-xs: 0.6875rem;
+  --text-xs--line-height: calc(1 / 0.6875);
+  --text-sm: 0.75rem;
+  --text-sm--line-height: calc(1.125 / 0.75);
+}
+
 @theme inline {
     --font-heading: var(--font-sans);
     --font-sans: 'Geist Variable', sans-serif;
@@ -124,7 +133,7 @@
     @apply border-border outline-ring/50;
     }
   body {
-    @apply bg-background text-foreground;
+    @apply bg-background text-sm text-foreground;
     }
   html {
     @apply font-sans;
@@ -316,18 +325,17 @@ html[data-skin="tiamat"] [data-slot="card-title"] {
 
 /* Claude's markdown replies in PR review chats; no typography plugin here. */
 .chat-markdown {
-  @apply flex flex-col gap-2 leading-relaxed break-words;
+  @apply flex flex-col gap-1.5 text-sm leading-relaxed break-words;
 }
 .chat-markdown h1, .chat-markdown h2, .chat-markdown h3, .chat-markdown h4 {
-  @apply mt-2 font-semibold;
+  @apply mt-1.5 text-sm font-semibold;
 }
-.chat-markdown h1 { @apply text-lg; }
-.chat-markdown h2 { @apply text-base; }
+.chat-markdown h1 { @apply text-[13px]; }
 .chat-markdown ul { @apply list-disc pl-5; }
 .chat-markdown ol { @apply list-decimal pl-5; }
 .chat-markdown a { @apply text-primary underline; }
 .chat-markdown code { @apply rounded bg-muted px-1 py-0.5 font-mono text-[0.85em]; }
-.chat-markdown pre { @apply overflow-x-auto rounded-lg bg-muted p-3; }
+.chat-markdown pre { @apply overflow-x-auto rounded-lg bg-muted p-3 text-xs; }
 .chat-markdown pre code { @apply bg-transparent p-0; }
 .chat-markdown blockquote { @apply border-l-2 pl-3 text-muted-foreground; }
 .chat-markdown table { @apply block overflow-x-auto text-xs; }
