@@ -5,10 +5,11 @@ from services import github_api as gh
 
 
 class Resp:
-    def __init__(self, status, body=None):
+    def __init__(self, status, body=None, headers=None):
         self.status_code = status
         self._body = body
         self.text = str(body)
+        self.headers = headers or {}
 
     def json(self):
         if self._body is None:
@@ -326,6 +327,7 @@ def test_list_open_pulls_normalizes_repos(gql):
                         "rebaseMergeAllowed": True,
                         "pullRequests": {
                             "totalCount": 51,
+                            "pageInfo": {"hasNextPage": True, "endCursor": "c1"},
                             "nodes": [
                                 _pr_node(1),
                                 _pr_node(2, author=None, reviewDecision=None),
@@ -341,11 +343,20 @@ def test_list_open_pulls_normalizes_repos(gql):
     out = gh.list_open_pulls(["acme/api", "acme/gone"])
     query, variables = log[0][3]["query"], log[0][3]["variables"]
     assert "states: OPEN" in query
-    assert variables == {"o0": "acme", "n0": "api", "o1": "acme", "n1": "gone"}
+    assert variables == {
+        "first": gh.OPEN_PULLS_PAGE,
+        "o0": "acme",
+        "n0": "api",
+        "a0": None,
+        "o1": "acme",
+        "n1": "gone",
+        "a1": None,
+    }
+    assert "after: $a0" in query and "after: $a1" in query
     assert out["viewer"] == "svc"
     api = out["repos"]["acme/api"]
     assert api["allowed"] == {"merge": True, "squash": False, "rebase": True}
-    assert api["truncated"] is True
+    assert api["cursor"] == "c1" and "error" not in api
     first, ghost = api["pulls"]
     assert first["author"] == {"login": "ann", "bot": False}
     assert (first["base"], first["head"], first["head_sha"]) == ("main", "feature/x", "sha1")
@@ -355,6 +366,90 @@ def test_list_open_pulls_normalizes_repos(gql):
     assert ghost["review_decision"] is None
     assert out["repos"]["acme/gone"] == {"error": "Could not resolve to a Repository"}
     assert first["last_activity"] is None
+
+
+def test_list_open_pulls_sends_cursors_and_reports_unreadable_prs(gql):
+    log, queue = gql
+    repo = {"mergeCommitAllowed": True, "squashMergeAllowed": True, "rebaseMergeAllowed": True}
+    queue.append(
+        Resp(
+            200,
+            {
+                "data": {
+                    "viewer": {"login": "svc"},
+                    "r0": repo
+                    | {
+                        "pullRequests": {
+                            "pageInfo": {"hasNextPage": False, "endCursor": "c9"},
+                            "nodes": [_pr_node(1), None, None],
+                        }
+                    },
+                    "r1": repo | {"pullRequests": None},
+                },
+                "errors": [
+                    {"message": "Timeout on author", "path": ["r0", "pullRequests", "nodes", 1]},
+                    {"message": "Forbidden", "path": ["r1", "pullRequests"]},
+                ],
+            },
+        )
+    )
+    out = gh.list_open_pulls(["acme/api", "acme/web"], {"acme/api": "c8"})
+    assert log[0][3]["variables"]["a0"] == "c8" and log[0][3]["variables"]["a1"] is None
+    api = out["repos"]["acme/api"]
+    assert [p["number"] for p in api["pulls"]] == [1]
+    assert api["cursor"] is None
+    assert api["error"] == "2 open PRs not shown: Timeout on author"
+    assert out["repos"]["acme/web"] == {"error": "Forbidden"}
+
+
+@pytest.fixture
+def slept(monkeypatch):
+    waits = []
+    monkeypatch.setattr(gh, "_sleep", waits.append)
+    return waits
+
+
+def test_graphql_retries_after_retry_after(gql, slept):
+    log, queue = gql
+    queue.append(Resp(403, {"message": "secondary rate limit"}, {"Retry-After": "3"}))
+    queue.append(Resp(200, {"data": {"ok": True}}))
+    assert gh.graphql("q")["data"] == {"ok": True}
+    assert slept == [3.0] and len(log) == 2
+
+
+def test_graphql_retries_rate_limited_graphql_error_until_reset(gql, slept, monkeypatch):
+    _, queue = gql
+    monkeypatch.setattr(gh.time, "time", lambda: 1000.0)
+    limited = {"data": None, "errors": [{"type": "RATE_LIMITED", "message": "API rate limit"}]}
+    queue.append(Resp(200, limited, {"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "1004"}))
+    queue.append(Resp(200, {"data": {"ok": True}}))
+    assert gh.graphql("q")["data"] == {"ok": True}
+    assert slept == [5.0]
+
+
+def test_graphql_gives_up_on_long_rate_limit_waits(gql, slept):
+    _, queue = gql
+    queue.append(Resp(429, {"message": "API rate limit exceeded"}, {"Retry-After": "600"}))
+    with pytest.raises(gh.GitHubRateLimited, match="retry in 600s") as exc:
+        gh.graphql("q")
+    assert exc.value.status == 429 and slept == []
+
+
+def test_graphql_gives_up_after_retries(gql, slept):
+    _, queue = gql
+    for _ in range(gh.RATE_LIMIT_RETRIES + 1):
+        queue.append(Resp(403, {"message": "secondary rate limit"}, {"Retry-After": "1"}))
+    with pytest.raises(gh.GitHubRateLimited):
+        gh.graphql("q")
+    assert slept == [1.0] * gh.RATE_LIMIT_RETRIES
+
+
+def test_graphql_does_not_retry_a_plain_forbidden(gql, slept):
+    _, queue = gql
+    queue.append(Resp(403, {"message": "Resource not accessible by integration"}))
+    with pytest.raises(gh.GitHubError) as exc:
+        gh.graphql("q")
+    assert not isinstance(exc.value, gh.GitHubRateLimited) and slept == []
 
 
 def _who(login, typename="User"):
@@ -380,6 +475,7 @@ def test_last_activity_is_newest_by_someone_else():
         },
     )
     assert gh._last_activity(pr) == {"login": "cy", "at": "2026-11-07T10:00:00Z", "kind": "review"}
+    assert gh._participants(pr) == ["ann", "bob", "codecov", "cy", "dee"]
     only_author = _pr_node(2, comments={"nodes": [{"createdAt": "2026-11-05T10:00:00Z", "author": _who("ann")}]})
     assert gh._last_activity(only_author) is None
 
@@ -398,8 +494,16 @@ def test_pull_details_maps_reviews_threads_and_comments(gql):
                             "reviews": {
                                 "totalCount": 2,
                                 "nodes": [
-                                    {"state": "COMMENTED", "author": {"login": "bob"}},
-                                    {"state": "APPROVED", "author": {"login": "ann"}},
+                                    {
+                                        "state": "COMMENTED",
+                                        "submittedAt": "2026-11-03T10:00:00Z",
+                                        "author": {"login": "bob"},
+                                    },
+                                    {
+                                        "state": "APPROVED",
+                                        "submittedAt": "2026-11-02T10:00:00Z",
+                                        "author": {"login": "ann"},
+                                    },
                                 ],
                             },
                             "reviewThreads": {
@@ -410,7 +514,16 @@ def test_pull_details_maps_reviews_threads_and_comments(gql):
                                     {"isResolved": False},
                                 ],
                             },
-                            "comments": {"totalCount": 1, "nodes": [{"author": None}]},
+                            "comments": {
+                                "totalCount": 2,
+                                "nodes": [
+                                    {"createdAt": "2026-11-04T10:00:00Z", "author": None},
+                                    {"createdAt": "2026-11-01T10:00:00Z", "author": {"login": "bob"}},
+                                ],
+                            },
+                            "commits": {
+                                "nodes": [{"commit": {"committedDate": "2026-11-05T10:00:00Z"}}]
+                            },
                         },
                         {
                             "id": "PR_2",
@@ -434,9 +547,12 @@ def test_pull_details_maps_reviews_threads_and_comments(gql):
             {"user": {"login": "ann"}, "state": "APPROVED"},
         ],
         "unresolved_threads": 2,
-        "issue_comment_authors": [None],
+        "issue_comment_authors": [None, "bob"],
+        "latest_feedback_by": {"bob": "2026-11-03T10:00:00Z", "ann": "2026-11-02T10:00:00Z"},
+        "last_commit_at": "2026-11-05T10:00:00Z",
         "details_truncated": False,
     }
+    assert out["PR_2"]["last_commit_at"] is None
     assert out["PR_2"]["mergeable_state"] == "unknown"
     assert out["PR_2"]["details_truncated"] is True
 

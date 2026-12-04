@@ -1,7 +1,8 @@
 """PR Queue: open PRs across tracked repos, sorted into what needs your attention.
 
 Live from GitHub GraphQL in two passes: a slim pass over every repo (grouped by token,
-in chunks), then review details for your own PRs only. "You" is the GITHUB_TOKEN user.
+in chunks, paged up to MAX_PAGES), then review details for your own PRs and for others'
+PRs you commented on. "You" is the GITHUB_TOKEN user.
 """
 
 import logging
@@ -9,13 +10,16 @@ from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 
+import requests
+
 from api.models import Project
 from api.pulls import is_release_flow
 from services import github_api as gh
 
 log = logging.getLogger("tiamat.queue")
 
-CHUNK = 15  # repos per pass-1 query; lower it if chunks time out
+CHUNK = 15  # repos per pass-1 query; a chunk that times out is split in half and retried
+MAX_PAGES = 10  # pass-1 pages per repo (of gh.OPEN_PULLS_PAGE); beyond that it is "truncated"
 DETAILS_CHUNK = 100  # PR ids per pass-2 query (GitHub's `nodes` limit)
 DEPENDABOT_LOGINS = {"dependabot", "dependabot[bot]", "app/dependabot"}
 
@@ -36,13 +40,30 @@ def allowed_methods(release_flow: bool, repo_allowed: dict) -> tuple[list[str], 
     return [], "Repo disallows merge commits" if release_flow else "Repo allows no merge method"
 
 
+def has_commits_since_my_feedback(pr: dict, me: str) -> bool:
+    """Someone else's PR, not approved, with commits newer than your last comment or review.
+    Needs pass-2 details; without them it is False."""
+    mine = (pr.get("latest_feedback_by") or {}).get(me)
+    last_commit = pr.get("last_commit_at")
+    return bool(
+        mine
+        and last_commit
+        and last_commit > mine
+        and not gh.summarize_reviews(pr.get("reviews") or [])["approved"]
+    )
+
+
 def classify(pr: dict, me: str) -> str | None:
-    """Which section a PR belongs to: "pending", "mine_commented", "mine_approved" or None.
-    Your PRs need their pass-2 details (reviews, unresolved_threads, issue_comment_authors)."""
+    """Which section a PR belongs to: "pending", "mine_commented", "mine_waiting",
+    "mine_approved" or None (drafts and Dependabot).
+    Your PRs need their pass-2 details (reviews, unresolved_threads, issue_comment_authors);
+    others' PRs you commented on need them to move to "mine_commented"."""
     if pr.get("draft"):
         return None
     author = pr.get("author")
     if (author or {}).get("login") != me:  # a deleted (ghost) author is someone else
+        if has_commits_since_my_feedback(pr, me):
+            return "mine_commented"
         return None if is_dependabot(author) else "pending"
 
     reviews = pr.get("reviews") or []
@@ -63,7 +84,7 @@ def classify(pr: dict, me: str) -> str | None:
         or others_commented
     ):
         return "mine_commented"
-    return None
+    return "mine_waiting"
 
 
 def _snapshot(project: Project) -> dict:
@@ -78,11 +99,62 @@ def _snapshot(project: Project) -> dict:
     }
 
 
-def _open_pulls(chunk: list[str]) -> tuple[list[str], dict | None, Exception | None]:
+def _too_heavy(exc: gh.GitHubError) -> bool:
+    """GitHub gave up on the query (gateway error, or it answered too slowly); a smaller one
+    may pass. Not when GitHub is unreachable: splitting would only multiply the timeouts."""
+    if isinstance(exc, gh.GitHubRateLimited):
+        return False
+    if isinstance(exc.__cause__, requests.ReadTimeout):
+        return True
+    message = str(exc).lower()
+    return exc.status in (502, 504) or (
+        message.startswith("graphql:") and ("timeout" in message or "something went wrong" in message)
+    )
+
+
+def _all_pages(chunk: list[str]) -> dict:
+    """`gh.list_open_pulls` for `chunk`, following each repo's cursor up to MAX_PAGES.
+    Each repo ends with "truncated" instead of "cursor"."""
+    repos = gh.list_open_pulls(chunk)["repos"]
+    cut_short: set[str] = set()
+    for _ in range(MAX_PAGES - 1):
+        cursors = {r: info["cursor"] for r, info in repos.items() if info.get("cursor")}
+        if not cursors:
+            break
+        try:
+            more = gh.list_open_pulls(list(cursors), cursors)["repos"]
+        except gh.GitHubError as exc:
+            more = {repo: {"error": str(exc)} for repo in cursors}
+        for repo, info in more.items():
+            prev = repos[repo]
+            if "pulls" not in info:
+                cut_short.add(repo)
+                error = f"Could not load more open PRs: {info['error']}"
+                repos[repo] = prev | {"cursor": None, "error": error}
+                continue
+            seen = {pr["id"] for pr in prev["pulls"]}
+            merged = prev | {
+                "pulls": prev["pulls"] + [pr for pr in info["pulls"] if pr["id"] not in seen],
+                "cursor": info["cursor"],
+            }
+            if "error" in info:
+                merged["error"] = "; ".join(filter(None, [prev.get("error"), info["error"]]))
+            repos[repo] = merged
+    for repo, info in repos.items():
+        if "pulls" in info:
+            info["truncated"] = bool(info.pop("cursor", None)) or repo in cut_short
+    return repos
+
+
+def _open_pulls(chunk: list[str]) -> list[tuple[list[str], dict | None, Exception | None]]:
     try:
-        return chunk, gh.list_open_pulls(chunk), None
+        return [(chunk, _all_pages(chunk), None)]
     except gh.GitHubError as exc:
-        return chunk, None, exc
+        if len(chunk) > 1 and _too_heavy(exc):
+            log.info("PR queue: chunk of %d failed (%s), splitting", len(chunk), exc)
+            mid = len(chunk) // 2
+            return _open_pulls(chunk[:mid]) + _open_pulls(chunk[mid:])
+        return [(chunk, None, exc)]
 
 
 def _details(job: tuple[str, list[str]]) -> tuple[list[str], dict | None, Exception | None]:
@@ -93,15 +165,22 @@ def _details(job: tuple[str, list[str]]) -> tuple[list[str], dict | None, Except
         return ids, None, exc
 
 
-def _row(target: dict, pr: dict, repo_allowed: dict) -> dict:
+def _row(targets: list[dict], pr: dict, repo_allowed: dict) -> dict:
+    # Several projects can track one repo: the PR belongs to all of them, and merges through
+    # the one whose release flow it is (if any), since that project's branches set the rules.
+    target = next(
+        (t for t in targets if is_release_flow(pr["base"], pr["head"], t["base"], t["head"])),
+        targets[0],
+    )
     release_flow = is_release_flow(pr["base"], pr["head"], target["base"], target["head"])
     methods, reason = allowed_methods(release_flow, repo_allowed)
     author = pr["author"]
     return {
         "project_id": target["project_id"],
         "project_name": target["project_name"],
+        "project_names": list(dict.fromkeys(t["project_name"] for t in targets)),
         "repo": target["repo"],
-        "teams": target["teams"],
+        "teams": list(dict.fromkeys(team for t in targets for team in t["teams"])),
         "number": pr["number"],
         "title": pr["title"],
         "url": pr["url"],
@@ -125,9 +204,11 @@ def _row(target: dict, pr: dict, repo_allowed: dict) -> dict:
 
 
 def build_queue(projects: list[Project]) -> dict:
-    """The three PR Queue sections for `projects`. A failing repo or chunk is reported in
+    """The PR Queue sections for `projects`. A failing repo or chunk is reported in
     `errors`; only when every chunk fails does this raise (GitHubUncertain or GitHubError)."""
-    targets = {t["repo"]: t for t in map(_snapshot, projects)}
+    targets: dict[str, list[dict]] = defaultdict(list)
+    for snapshot in map(_snapshot, projects):
+        targets[snapshot["repo"]].append(snapshot)
     me = gh.token_login(None)
     if not me:
         raise gh.GitHubError("Could not determine GITHUB_TOKEN user")
@@ -144,31 +225,40 @@ def build_queue(projects: list[Project]) -> dict:
     failures: list[Exception] = []
     prs: list[tuple[dict, dict]] = []  # (raw PR, row)
     with ThreadPoolExecutor(max_workers=8) as pool:
-        pass1 = list(pool.map(_open_pulls, chunks))
+        pass1 = [part for parts in pool.map(_open_pulls, chunks) for part in parts]
     for chunk, result, exc in pass1:
         if exc is not None:
             log.warning("PR queue: chunk %s failed: %s", chunk, exc)
             failures.append(exc)
-            errors += [_error(targets[r], str(exc)) for r in chunk]
+            errors += [_error(targets[r][0], str(exc)) for r in chunk]
             continue
         for repo in chunk:
-            info = result["repos"].get(repo) or {"error": "Missing from GitHub's answer"}
+            info = result.get(repo) or {"error": "Missing from GitHub's answer"}
             if "error" in info:
-                errors.append(_error(targets[repo], info["error"]))
+                errors.append(_error(targets[repo][0], info["error"]))
+            if "pulls" not in info:
                 continue
             if info["truncated"]:
-                truncated.append({"project_id": targets[repo]["project_id"], "repo": repo})
+                truncated.append({"project_id": targets[repo][0]["project_id"], "repo": repo})
             prs += [(pr, _row(targets[repo], pr, info["allowed"])) for pr in info["pulls"]]
-    if chunks and len(failures) == len(chunks):
+    if pass1 and len(failures) == len(pass1):
         uncertain = next((f for f in failures if isinstance(f, gh.GitHubUncertain)), None)
         raise uncertain or failures[0]
 
-    # Pass 2: review details for my own non-draft PRs, with the token of each PR's repo.
+    # Pass 2: review details, with the token of each PR's repo, for my own non-draft PRs and
+    # for others' PRs I commented on (to spot commits pushed since).
     mine = [
         (pr, row) for pr, row in prs if not pr["draft"] and (pr["author"] or {}).get("login") == me
     ]
+    followed = [
+        (pr, row)
+        for pr, row in prs
+        if not pr["draft"]
+        and (pr["author"] or {}).get("login") != me
+        and me in (pr.get("participants") or [])
+    ]
     by_group: dict[str, list[tuple[dict, dict]]] = defaultdict(list)
-    for pr, row in mine:
+    for pr, row in mine + followed:
         by_group[gh.token_key(row["repo"])].append((pr, row))
     jobs = [
         (items[0][1]["repo"], [pr["id"] for pr, _ in items[i : i + DETAILS_CHUNK]])
@@ -188,18 +278,26 @@ def build_queue(projects: list[Project]) -> dict:
                 missing = [i for i in ids if i not in result]
                 failed_ids |= dict.fromkeys(missing, "PR not returned by GitHub")
 
-    sections: dict[str, list[dict]] = {"pending": [], "mine_commented": [], "mine_approved": []}
+    sections: dict[str, list[dict]] = {
+        "pending": [],
+        "mine_commented": [],
+        "mine_waiting": [],
+        "mine_approved": [],
+    }
     reported: set[str] = set()
     for pr, row in prs:
         detail = details.get(pr["id"])
-        if pr["id"] in mine_ids:
+        if detail is None and pr["id"] in failed_ids and row["repo"] not in reported:
+            # Also for followed PRs, which stay in Pending without their details.
+            reported.add(row["repo"])
+            errors.append(_error(row, f"Could not read reviews: {failed_ids[pr['id']]}"))
+        if pr["id"] in mine_ids or detail is not None:
             if detail is None:
                 # Shown (not dropped) so the PR doesn't silently vanish; never approved.
                 row |= {"mergeable_state": "unknown", "details_error": True}
                 if row["repo"] not in reported:
                     reported.add(row["repo"])
-                    reason = failed_ids.get(pr["id"], "PR not returned by GitHub")
-                    errors.append(_error(row, f"Could not read reviews: {reason}"))
+                    errors.append(_error(row, "Could not read reviews: PR not returned by GitHub"))
                 sections["mine_commented"].append(row)
                 continue
             pr = pr | detail

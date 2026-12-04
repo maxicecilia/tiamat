@@ -8,6 +8,8 @@ export type MergeMethod = 'merge' | 'squash' | 'rebase'
 export type QueuePr = {
   project_id: number
   project_name: string
+  /** Every project tracking this repo; project_id/project_name is the one merges go through. */
+  project_names: string[]
   repo: string
   teams: string[]
   number: number
@@ -36,6 +38,7 @@ export type PrQueue = {
   me: string
   pending: QueuePr[]
   mine_commented: QueuePr[]
+  mine_waiting: QueuePr[]
   mine_approved: QueuePr[]
   errors: { project_id: number; repo: string; error: string }[]
   truncated: { project_id: number; repo: string }[]

@@ -1,6 +1,7 @@
 from types import SimpleNamespace
 
 import pytest
+import requests
 
 from api import queue
 from services import github_api as gh
@@ -24,6 +25,11 @@ def _pr(login=ME, bot=False, **over):
         "last_activity": {"login": "bob", "at": "2026-11-02T10:00:00Z", "kind": "comment"},
         "author": {"login": login, "bot": bot},
     } | over
+
+
+def _caused_by(exc, cause):
+    exc.__cause__ = cause
+    return exc
 
 
 def _review(login, state):
@@ -70,9 +76,10 @@ def test_mine_means_the_default_token_user_not_the_org_viewer():
     assert queue.classify(_pr("acme-bot-svc"), ME) == "pending"
 
 
-def test_my_pr_without_activity_shows_nowhere():
+def test_my_pr_without_feedback_is_waiting():
     assert (
-        queue.classify(_pr(reviews=[], unresolved_threads=0, issue_comment_authors=[]), ME) is None
+        queue.classify(_pr(reviews=[], unresolved_threads=0, issue_comment_authors=[]), ME)
+        == "mine_waiting"
     )
 
 
@@ -92,12 +99,12 @@ def test_my_pr_with_feedback_is_commented(details):
 
 def test_ghost_commenters_do_not_count():
     pr = _pr(reviews=[_review(None, "COMMENTED")], issue_comment_authors=[None])
-    assert queue.classify(pr, ME) is None
+    assert queue.classify(pr, ME) == "mine_waiting"
 
 
 def test_my_own_comments_do_not_count():
     pr = _pr(reviews=[_review(ME, "COMMENTED")], issue_comment_authors=[ME])
-    assert queue.classify(pr, ME) is None
+    assert queue.classify(pr, ME) == "mine_waiting"
 
 
 def test_approved_wins_even_with_open_threads():
@@ -146,20 +153,28 @@ def _project(pid, repo, base="main", head="release", teams=()):
     )
 
 
-def _listing(*pulls, allowed=ALL, truncated=False):
-    return {"allowed": allowed, "pulls": list(pulls), "truncated": truncated}
+def _listing(*pulls, allowed=ALL, cursor=None, error=None):
+    out = {"allowed": allowed, "pulls": list(pulls), "cursor": cursor}
+    return out | {"error": error} if error else out
 
 
 @pytest.fixture
 def github(monkeypatch):
-    """Fake pass 1 / pass 2. `state["repos"]` maps repo -> listing; `state["fail"]` maps
-    repo -> exception raised by any chunk containing it."""
-    state = {"repos": {}, "details": {}, "fail": {}, "details_fail": None, "calls": []}
+    """Fake pass 1 / pass 2. `state["repos"]` maps repo -> first page and `state["pages"]`
+    (repo, cursor) -> a later one (a listing, or an exception for that query);
+    `state["fail"]` maps repo -> exception raised by any first-page chunk containing it."""
+    state = {"repos": {}, "pages": {}, "details": {}, "fail": {}, "details_fail": None, "calls": []}
     monkeypatch.setattr(gh, "is_configured", lambda: True)
     monkeypatch.setattr(gh, "token_login", lambda repo: ME)
 
-    def list_open_pulls(repos):
+    def list_open_pulls(repos, cursors=None):
         state["calls"].append(list(repos))
+        if cursors:
+            pages = {r: state["pages"][(r, cursors[r])] for r in repos}
+            for page in pages.values():
+                if isinstance(page, Exception):
+                    raise page
+            return {"viewer": "svc", "repos": pages}
         for repo in repos:
             if repo in state["fail"]:
                 raise state["fail"][repo]
@@ -175,32 +190,73 @@ def github(monkeypatch):
     return state
 
 
-def _details(reviews=(), threads=0, comments=(), state="clean"):
+def _details(reviews=(), threads=0, comments=(), state="clean", feedback=None, commit_at=None):
     return {
         "mergeable_state": state,
         "reviews": list(reviews),
         "unresolved_threads": threads,
         "issue_comment_authors": list(comments),
+        "latest_feedback_by": feedback or {},
+        "last_commit_at": commit_at,
         "details_truncated": False,
     }
 
 
-def test_build_queue_sorts_rows_into_sections(github):
+def test_others_prs_with_commits_since_my_feedback_are_mine_pending(github):
+    mine_then_commit = {"feedback": {ME: "2026-11-03T10:00:00Z"}, "commit_at": "2026-11-04T10:00:00Z"}
+    github["repos"]["acme/api"] = _listing(
+        _pr("ann", id="B1", number=1, participants=[ME]),
+        _pr("ann", id="B2", number=2, participants=[ME]),
+        _pr("ann", id="B3", number=3, participants=[ME]),
+        _pr("ann", id="B4", number=4, participants=["bob"]),
+        _pr("dependabot[bot]", True, id="B5", number=5, participants=[ME]),
+        _pr("ann", id="B6", number=6, participants=[ME], draft=True),
+    )
+    github["details"] = {
+        "B1": _details(**mine_then_commit),
+        "B2": _details(feedback={ME: "2026-11-05T10:00:00Z"}, commit_at="2026-11-04T10:00:00Z"),
+        "B3": _details([_review("bob", "APPROVED")], **mine_then_commit),
+        "B4": _details(**mine_then_commit),
+        "B5": _details(**mine_then_commit),
+        "B6": _details(**mine_then_commit),
+    }
+    out = queue.build_queue([_project(1, "acme/api")])
+    assert [r["number"] for r in out["mine_commented"]] == [1, 5]
+    assert [r["number"] for r in out["pending"]] == [2, 3, 4]
+    assert out["errors"] == []
+
+
+def test_followed_pr_with_failed_details_stays_pending_and_is_reported(github):
+    github["repos"]["acme/api"] = _listing(_pr("ann", id="B1", participants=[ME]))
+    github["details_fail"] = gh.GitHubError("Bad gateway", 502)
+    out = queue.build_queue([_project(1, "acme/api")])
+    assert [r["number"] for r in out["pending"]] == [1]
+    assert out["mine_commented"] == []
+    assert out["errors"] == [
+        {"project_id": 1, "repo": "acme/api", "error": "Could not read reviews: Bad gateway"}
+    ]
+
+
+def test_build_queue_sorts_rows_into_sections(github, monkeypatch):
     github["repos"]["acme/api"] = _listing(
         _pr("ann", id="A1", number=1),
         _pr(ME, id="A2", number=2, base="main", head="release"),
         _pr(ME, id="A3", number=3),
         _pr("dependabot[bot]", True, id="A4", number=4),
-        truncated=True,
+        _pr(ME, id="A5", number=5),
+        cursor="next",
     )
+    monkeypatch.setattr(queue, "MAX_PAGES", 1)
     github["details"] = {
         "A2": _details([_review("ann", "APPROVED")], threads=2),
         "A3": _details(comments=["bob"], state="blocked"),
+        "A5": _details(),
     }
     out = queue.build_queue([_project(1, "acme/api", teams=["platform"])])
     assert out["me"] == ME
     assert [r["number"] for r in out["pending"]] == [1]
     assert [r["number"] for r in out["mine_commented"]] == [3]
+    assert [r["number"] for r in out["mine_waiting"]] == [5]
     [approved] = out["mine_approved"]
     assert approved["number"] == 2
     assert approved["unresolved_threads"] == 2
@@ -217,15 +273,122 @@ def test_build_queue_sorts_rows_into_sections(github):
 def test_one_failing_chunk_reports_each_of_its_repos(github, monkeypatch):
     monkeypatch.setattr(queue, "CHUNK", 2)
     github["repos"]["acme/c"] = _listing(_pr("ann", id="C1", number=7))
-    github["fail"]["acme/a"] = gh.GitHubError("Bad gateway", 502)
+    github["fail"]["acme/a"] = gh.GitHubError("Bad credentials", 401)
     projects = [_project(1, "acme/a"), _project(2, "acme/b"), _project(3, "acme/c")]
     out = queue.build_queue(projects)
     assert sorted(map(sorted, github["calls"])) == [["acme/a", "acme/b"], ["acme/c"]]
     assert out["errors"] == [
-        {"project_id": 1, "repo": "acme/a", "error": "Bad gateway"},
-        {"project_id": 2, "repo": "acme/b", "error": "Bad gateway"},
+        {"project_id": 1, "repo": "acme/a", "error": "Bad credentials"},
+        {"project_id": 2, "repo": "acme/b", "error": "Bad credentials"},
     ]
     assert [r["repo"] for r in out["pending"]] == ["acme/c"]
+
+
+@pytest.mark.parametrize(
+    "exc",
+    [
+        gh.GitHubError("Bad gateway", 502),
+        _caused_by(gh.GitHubUncertain("No response from GitHub"), requests.ReadTimeout()),
+        gh.GitHubError("GraphQL: Something went wrong while executing your query"),
+    ],
+    ids=["502", "read-timeout", "graphql-timeout"],
+)
+def test_timed_out_chunk_is_split_until_only_the_bad_repo_fails(github, monkeypatch, exc):
+    monkeypatch.setattr(queue, "CHUNK", 4)
+    github["repos"]["acme/b"] = _listing(_pr("ann", id="B1", number=1))
+    github["repos"]["acme/d"] = _listing(_pr("ann", id="D1", number=2))
+    github["fail"]["acme/a"] = exc
+    projects = [_project(i, f"acme/{r}") for i, r in enumerate("abcd", 1)]
+    out = queue.build_queue(projects)
+    assert github["calls"] == [
+        ["acme/a", "acme/b", "acme/c", "acme/d"],
+        ["acme/a", "acme/b"],
+        ["acme/a"],
+        ["acme/b"],
+        ["acme/c", "acme/d"],
+    ]
+    assert out["errors"] == [{"project_id": 1, "repo": "acme/a", "error": str(exc)}]
+    assert sorted(r["number"] for r in out["pending"]) == [1, 2]
+
+
+@pytest.mark.parametrize(
+    "exc",
+    [
+        gh.GitHubRateLimited("Rate limited by GitHub", 403),
+        _caused_by(gh.GitHubUncertain("No response from GitHub"), requests.ConnectionError()),
+        _caused_by(gh.GitHubError("Could not reach GitHub: timeout"), requests.ConnectTimeout()),
+    ],
+    ids=["rate-limited", "connection-error", "connect-timeout"],
+)
+def test_unreachable_or_rate_limited_chunk_is_not_split(github, monkeypatch, exc):
+    monkeypatch.setattr(queue, "CHUNK", 2)
+    github["fail"]["acme/a"] = exc
+    with pytest.raises(type(exc)):
+        queue.build_queue([_project(1, "acme/a"), _project(2, "acme/b")])
+    assert github["calls"] == [["acme/a", "acme/b"]]
+
+
+def test_open_prs_are_paged_past_the_first_page(github):
+    github["repos"]["acme/api"] = _listing(_pr("ann", id="P1", number=1), cursor="c1")
+    github["repos"]["acme/web"] = _listing(_pr("ann", id="W1", number=9))
+    github["pages"][("acme/api", "c1")] = _listing(
+        _pr("ann", id="P1", number=1), _pr("bob", id="P2", number=2), cursor="c2"
+    )
+    github["pages"][("acme/api", "c2")] = _listing(_pr("cat", id="P3", number=3))
+    out = queue.build_queue([_project(1, "acme/api"), _project(2, "acme/web")])
+    assert github["calls"][1:] == [["acme/api"], ["acme/api"]]
+    assert sorted(r["number"] for r in out["pending"]) == [1, 2, 3, 9]
+    assert out["truncated"] == [] and out["errors"] == []
+
+
+def test_paging_stops_at_max_pages_as_truncated(github, monkeypatch):
+    monkeypatch.setattr(queue, "MAX_PAGES", 2)
+    github["repos"]["acme/api"] = _listing(_pr("ann", id="P1", number=1), cursor="c1")
+    github["pages"][("acme/api", "c1")] = _listing(_pr("ann", id="P2", number=2), cursor="c2")
+    out = queue.build_queue([_project(1, "acme/api")])
+    assert [r["number"] for r in out["pending"]] == [1, 2]
+    assert out["truncated"] == [{"project_id": 1, "repo": "acme/api"}]
+
+
+def test_failed_later_page_keeps_earlier_prs_and_reports_both(github):
+    github["repos"]["acme/api"] = _listing(_pr("ann", id="P1", number=1), cursor="c1")
+    github["pages"][("acme/api", "c1")] = gh.GitHubError("Bad gateway", 502)
+    out = queue.build_queue([_project(1, "acme/api")])
+    assert [r["number"] for r in out["pending"]] == [1]
+    assert out["truncated"] == [{"project_id": 1, "repo": "acme/api"}]
+    assert out["errors"] == [
+        {"project_id": 1, "repo": "acme/api", "error": "Could not load more open PRs: Bad gateway"}
+    ]
+    assert len(github["calls"]) == 2
+
+
+def test_partly_readable_repo_shows_its_prs_and_an_error(github):
+    github["repos"]["acme/api"] = _listing(
+        _pr("ann", id="P1", number=1), error="1 open PR not shown: Timeout"
+    )
+    out = queue.build_queue([_project(1, "acme/api")])
+    assert [r["number"] for r in out["pending"]] == [1]
+    assert out["errors"] == [
+        {"project_id": 1, "repo": "acme/api", "error": "1 open PR not shown: Timeout"}
+    ]
+
+
+def test_projects_sharing_a_repo_share_its_prs(github):
+    github["repos"]["acme/mono"] = _listing(
+        _pr("ann", id="M1", number=1, base="main", head="feature/x"),
+        _pr("ann", id="M2", number=2, base="main", head="release-web"),
+    )
+    api = _project(1, "acme/mono", head="release-api", teams=["platform"])
+    web = _project(2, "acme/mono", head="release-web", teams=["web", "platform"])
+    api.name, web.name = "mono-api", "mono-web"
+    out = queue.build_queue([api, web])
+    assert github["calls"] == [["acme/mono"]]
+    plain, release = sorted(out["pending"], key=lambda r: r["number"])
+    assert plain["project_names"] == release["project_names"] == ["mono-api", "mono-web"]
+    assert plain["teams"] == ["platform", "web"]
+    assert (plain["project_id"], plain["release_flow"]) == (1, False)
+    assert (release["project_id"], release["release_flow"]) == (2, True)
+    assert release["allowed_methods"] == ["merge"]
 
 
 def test_unreadable_repo_is_one_error(github):
@@ -339,6 +502,7 @@ def test_pr_queue_endpoint(client, github):
     assert PENDING_KEYS | {"unresolved_threads"} <= commented.keys()
     assert commented["changes_requested_by"] == ["bob"] and commented["unresolved_threads"] == 1
     assert [r["number"] for r in out["mine_approved"]] == [2]
+    assert out["mine_waiting"] == []
     assert {"fetched_at", "me", "errors", "truncated"} <= out.keys()
 
 

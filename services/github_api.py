@@ -6,6 +6,7 @@ raise `GitHubError`, so the API can turn failures into HTTP responses.
 """
 
 import os
+import time
 from datetime import datetime
 from urllib.parse import quote
 
@@ -27,6 +28,10 @@ class GitHubUncertain(GitHubError):
 
     For a dispatch this means the workflow might be running, so it must not be retried blindly.
     """
+
+
+class GitHubRateLimited(GitHubError):
+    """GitHub kept rate-limiting the request, or asked for a longer wait than we allow."""
 
 
 def is_configured() -> bool:
@@ -360,19 +365,74 @@ def create_release(
 MERGE_INFO_PREVIEW = "application/vnd.github.merge-info-preview+json"
 
 
+# A live page load waits at most this long for one rate-limit backoff, and retries this often.
+RATE_LIMIT_MAX_WAIT = 20
+RATE_LIMIT_RETRIES = 2
+_sleep = time.sleep
+
+
+def _rate_limit_wait(response: requests.Response, body: dict | None) -> float | None:
+    """Seconds GitHub asks us to wait when `response` is a rate limit, else None.
+    Primary limits come back as 403/429 or as a 200 with a RATE_LIMITED GraphQL error;
+    secondary limits as 403/429 with Retry-After, or (per GitHub's docs) "wait a minute"."""
+    errors = (body or {}).get("errors") or []
+    graphql_limited = any(isinstance(e, dict) and e.get("type") == "RATE_LIMITED" for e in errors)
+    if response.status_code not in (403, 429) and not graphql_limited:
+        return None
+    headers = response.headers or {}
+    if retry_after := headers.get("Retry-After"):
+        try:
+            return max(float(retry_after), 0)
+        except ValueError:
+            pass
+    if headers.get("X-RateLimit-Remaining") == "0" and (reset := headers.get("X-RateLimit-Reset")):
+        try:
+            return max(float(reset) - time.time(), 0) + 1
+        except ValueError:
+            pass
+    text = str((body or {}).get("message") or "") + " ".join(
+        str(e.get("message") or "") for e in errors if isinstance(e, dict)
+    )
+    if graphql_limited or "rate limit" in text.lower():
+        return 60
+    return None
+
+
 def graphql(query: str, variables: dict | None = None, repo: str | None = None) -> dict:
     """Run a GraphQL query with `repo`'s token. Returns {"data", "errors"}: partial results
-    (some fields null, with errors) are allowed; no data at all raises."""
-    response = _request(
-        "POST",
-        repo,
-        "graphql",
-        extra_headers={"Accept": MERGE_INFO_PREVIEW},
-        json={"query": query, "variables": variables or {}},
-    )
+    (some fields null, with errors) are allowed; no data at all raises. Rate limits are
+    retried when GitHub asks for a short enough wait; otherwise they raise GitHubRateLimited."""
+    for attempt in range(RATE_LIMIT_RETRIES + 1):
+        response = _request(
+            "POST",
+            repo,
+            "graphql",
+            extra_headers={"Accept": MERGE_INFO_PREVIEW},
+            json={"query": query, "variables": variables or {}},
+        )
+        try:
+            body = response.json()
+        except ValueError:
+            body = None
+        if not isinstance(body, dict):
+            body = None
+        wait = _rate_limit_wait(response, body)
+        if wait is None:
+            break
+        if wait > RATE_LIMIT_MAX_WAIT or attempt == RATE_LIMIT_RETRIES:
+            message = (
+                _error_message(response)
+                if response.status_code != 200
+                else "API rate limit exceeded"
+            )
+            raise GitHubRateLimited(
+                f"Rate limited by GitHub (retry in {round(wait)}s): {message}", response.status_code
+            )
+        _sleep(wait)
     if response.status_code != 200:
         raise GitHubError(_error_message(response), response.status_code)
-    body = _json(response)
+    if body is None:
+        raise GitHubError(f"Unexpected response from GitHub: {response.text[:200]}")
     errors = body.get("errors") or []
     if body.get("data") is None:
         messages = "; ".join(e.get("message", "") for e in errors if isinstance(e, dict))
@@ -393,10 +453,15 @@ def _error_for(errors: list, *path) -> str | None:
     return None
 
 
+OPEN_PULLS_PAGE = 50
+
 _OPEN_PULLS_FIELDS = """
     nameWithOwner mergeCommitAllowed squashMergeAllowed rebaseMergeAllowed
-    pullRequests(states: OPEN, first: 50, orderBy: {field: CREATED_AT, direction: DESC}) {
+    pullRequests(
+      states: OPEN, first: $first, after: $after, orderBy: {field: CREATED_AT, direction: DESC}
+    ) {
       totalCount
+      pageInfo { hasNextPage endCursor }
       nodes {
         id number title url isDraft createdAt baseRefName headRefName headRefOid
         reviewDecision author { login __typename }
@@ -424,15 +489,29 @@ def _last_activity(pr: dict) -> dict | None:
     return latest
 
 
-def list_open_pulls(repos: list[str]) -> dict:
-    """Open PRs (newest 50) and allowed merge methods of `repos`, in one query. All repos
-    must share a token (see `token_key`). A repo that can't be read gets {"error"}."""
-    params, fields, variables = [], [], {}
+def _participants(pr: dict) -> list[str]:
+    """Logins that commented or reviewed `pr` (among the last 20 of each)."""
+    logins = {
+        ((item or {}).get("author") or {}).get("login")
+        for conn in ("comments", "reviews")
+        for item in ((pr.get(conn) or {}).get("nodes")) or []
+    }
+    return sorted(login for login in logins if login)
+
+
+def list_open_pulls(repos: list[str], cursors: dict[str, str] | None = None) -> dict:
+    """One page (newest first) of open PRs and the allowed merge methods of `repos`, in one
+    query. All repos must share a token (see `token_key`). `cursors` maps a repo to the
+    `cursor` of its previous page. A repo with more pages gets a "cursor". A repo that can't
+    be read gets {"error"}; one whose PRs were only partly readable gets "error" and "pulls"."""
+    cursors = cursors or {}
+    params, fields, variables = ["$first: Int!"], [], {"first": OPEN_PULLS_PAGE}
     for i, repo in enumerate(repos):
         owner, name = repo.split("/", 1)
-        params.append(f"$o{i}: String!, $n{i}: String!")
-        fields.append(f"r{i}: repository(owner: $o{i}, name: $n{i}) {{{_OPEN_PULLS_FIELDS}}}")
-        variables |= {f"o{i}": owner, f"n{i}": name}
+        params.append(f"$o{i}: String!, $n{i}: String!, $a{i}: String")
+        body = _OPEN_PULLS_FIELDS.replace("$after", f"$a{i}")
+        fields.append(f"r{i}: repository(owner: $o{i}, name: $n{i}) {{{body}}}")
+        variables |= {f"o{i}": owner, f"n{i}": name, f"a{i}": cursors.get(repo)}
     query = f"query({', '.join(params)}) {{ viewer {{ login }} {' '.join(fields)} }}"
     result = graphql(query, variables, repos[0] if repos else None)
     data, errors = result["data"], result["errors"]
@@ -443,15 +522,23 @@ def list_open_pulls(repos: list[str]) -> dict:
         if node is None:
             out[repo] = {"error": _error_for(errors, f"r{i}") or "Repository not accessible"}
             continue
-        prs = node.get("pullRequests") or {}
-        nodes = [n for n in prs.get("nodes") or [] if n]
-        out[repo] = {
+        prs = node.get("pullRequests")
+        if prs is None:
+            out[repo] = {
+                "error": _error_for(errors, f"r{i}", "pullRequests")
+                or "Could not list pull requests"
+            }
+            continue
+        raw = prs.get("nodes") or []
+        nodes = [n for n in raw if n]
+        page = prs.get("pageInfo") or {}
+        info = {
             "allowed": {
                 "merge": bool(node.get("mergeCommitAllowed")),
                 "squash": bool(node.get("squashMergeAllowed")),
                 "rebase": bool(node.get("rebaseMergeAllowed")),
             },
-            "truncated": (prs.get("totalCount") or 0) > len(nodes),
+            "cursor": page.get("endCursor") if page.get("hasNextPage") else None,
             "pulls": [
                 {
                     "id": n["id"],
@@ -466,10 +553,17 @@ def list_open_pulls(repos: list[str]) -> dict:
                     "review_decision": (n.get("reviewDecision") or "").lower() or None,
                     "author": _author(n.get("author")),
                     "last_activity": _last_activity(n),
+                    "participants": _participants(n),
                 }
                 for n in nodes
             ],
         }
+        if unreadable := len(raw) - len(nodes):
+            reason = _error_for(errors, f"r{i}", "pullRequests") or "returned empty by GitHub"
+            info["error"] = (
+                f"{unreadable} open PR{'s' if unreadable > 1 else ''} not shown: {reason}"
+            )
+        out[repo] = info
     return {"viewer": (data.get("viewer") or {}).get("login"), "repos": out}
 
 
@@ -479,9 +573,10 @@ query($ids: [ID!]!) {
     ... on PullRequest {
       id
       mergeStateStatus
-      reviews(last: 100) { totalCount nodes { state author { login } } }
+      reviews(last: 100) { totalCount nodes { state submittedAt author { login } } }
       reviewThreads(last: 100) { totalCount nodes { isResolved } }
-      comments(last: 50) { totalCount nodes { author { login } } }
+      comments(last: 50) { totalCount nodes { createdAt author { login } } }
+      commits(last: 1) { nodes { commit { committedDate } } }
     }
   }
 }
@@ -490,7 +585,8 @@ query($ids: [ID!]!) {
 
 def pull_details(ids: list[str], repo: str) -> dict[str, dict]:
     """Review state of PRs by node id (up to 100, all readable with `repo`'s token).
-    Reviews come back in REST shape, oldest first, ready for `summarize_reviews`."""
+    Reviews come back in REST shape, oldest first, ready for `summarize_reviews`.
+    `latest_feedback_by` maps each login to its newest comment or submitted review."""
     data = graphql(_PULL_DETAILS_QUERY, {"ids": ids}, repo)["data"]
     out = {}
     for node in data.get("nodes") or []:
@@ -502,6 +598,14 @@ def pull_details(ids: list[str], repo: str) -> dict[str, dict]:
         review_nodes = [r for r in reviews.get("nodes") or [] if r]
         thread_nodes = [t for t in threads.get("nodes") or [] if t]
         comment_nodes = [c for c in comments.get("nodes") or [] if c]
+        latest_feedback_by: dict[str, str] = {}
+        for item, when in [(r, "submittedAt") for r in review_nodes] + [
+            (c, "createdAt") for c in comment_nodes
+        ]:
+            login, at = (item.get("author") or {}).get("login"), item.get(when)
+            if login and at and at > latest_feedback_by.get(login, ""):
+                latest_feedback_by[login] = at
+        commit_nodes = [c for c in (node.get("commits") or {}).get("nodes") or [] if c]
         out[node["id"]] = {
             # Lazily computed by GitHub (and a field error when unavailable): "unknown".
             "mergeable_state": (node.get("mergeStateStatus") or "unknown").lower(),
@@ -511,6 +615,11 @@ def pull_details(ids: list[str], repo: str) -> dict[str, dict]:
             ],
             "unresolved_threads": sum(1 for t in thread_nodes if not t.get("isResolved")),
             "issue_comment_authors": [(c.get("author") or {}).get("login") for c in comment_nodes],
+            "latest_feedback_by": latest_feedback_by,
+            # Committer date, so a rebase or amend counts as new commits.
+            "last_commit_at": (commit_nodes[-1].get("commit") or {}).get("committedDate")
+            if commit_nodes
+            else None,
             "details_truncated": any(
                 (conn.get("totalCount") or 0) > len(nodes)
                 for conn, nodes in (

@@ -59,14 +59,15 @@ export default function PrQueuePage() {
   const query = useQuery({ queryKey: ['pr-queue'], queryFn: api.prQueue, staleTime: 5 * 60_000 })
   const { data } = query
 
-  const all = data ? [...data.pending, ...data.mine_commented, ...data.mine_approved] : []
+  const errorRepos = data ? new Set(data.errors.map((e) => e.repo)).size : 0
+  const all = data ? [...data.pending, ...data.mine_commented, ...data.mine_waiting, ...data.mine_approved] : []
   const teams = [...new Set(all.flatMap((p) => p.teams))].sort()
-  const projects = [...new Set(all.map((p) => p.project_name))].sort()
+  const projects = [...new Set(all.flatMap((p) => p.project_names))].sort()
   // A selection that vanished after a refetch falls back to "all" instead of hiding every row.
   const team = selectedTeam !== null && teams.includes(selectedTeam) ? selectedTeam : null
   const project = projects.includes(selectedProject) ? selectedProject : ALL_PROJECTS
   const keep = (p: QueuePr) =>
-    (team === null || p.teams.includes(team)) && (project === ALL_PROJECTS || p.project_name === project)
+    (team === null || p.teams.includes(team)) && (project === ALL_PROJECTS || p.project_names.includes(project))
   // Only for Pending: your own approved PRs are the ones you merge, and yours with comments have activity.
   const keepPending = (p: QueuePr) =>
     keep(p) &&
@@ -156,8 +157,7 @@ export default function PrQueuePage() {
             <TriangleAlert className="size-3.5 shrink-0" aria-hidden />
             <span>
               {[
-                data.errors.length > 0 &&
-                  `${data.errors.length} ${data.errors.length === 1 ? "repo couldn't" : "repos couldn't"} be loaded`,
+                errorRepos > 0 && `${errorRepos} ${errorRepos === 1 ? 'repo' : 'repos'} had problems loading`,
                 data.truncated.length > 0 &&
                   `${data.truncated.length} ${data.truncated.length === 1 ? 'repo has' : 'repos have'} more open PRs than shown`,
               ]
@@ -193,8 +193,14 @@ export default function PrQueuePage() {
           <Section
             id="mine_commented"
             title="Mine pending"
-            description="Your PRs that are not approved and have changes requested or unresolved feedback."
+            description="Your PRs that are not approved and have changes requested or unresolved feedback, and others' unapproved PRs with commits since your last comment."
             rows={data.mine_commented.filter(keep)}
+          />
+          <Section
+            id="mine_waiting"
+            title="Mine waiting"
+            description="Your PRs that nobody has reviewed or commented on yet."
+            rows={data.mine_waiting.filter(keep)}
           />
           <Section
             id="pending"
