@@ -414,6 +414,25 @@ def test_recreated_tag_recomputes_lead_time(client, fake_gh):
         assert r.lead_time_hours == 72.0
 
 
+def test_recreated_tag_also_repairs_the_next_release(client, fake_gh):
+    fake_gh.releases = {
+        "acme/api": [
+            _rel("4.2.0", "2026-11-12T10:00:00Z"),
+            _rel("4.1.0", "2026-11-05T10:00:00Z"),
+            _rel("4.0.0", "2026-11-01T10:00:00Z"),
+        ]
+    }
+    _sync(client)
+    fake_gh.compares.clear()
+    # 4.1.0 is re-tagged on a later commit: 4.2.0's range (4.1.0...4.2.0) changed too.
+    fake_gh.releases["acme/api"][1] = _rel("4.1.0", "2026-11-06T10:00:00Z")
+    _sync(client)
+    assert sorted(fake_gh.compares) == [
+        ("acme/api", "4.0.0", "4.1.0"),
+        ("acme/api", "4.1.0", "4.2.0"),
+    ]
+
+
 def test_prereleases_are_skipped_when_pairing_releases(client, fake_gh):
     fake_gh.releases = {
         "acme/api": [
