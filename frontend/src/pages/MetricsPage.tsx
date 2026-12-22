@@ -134,7 +134,10 @@ export default function MetricsPage() {
 
   const { data: status } = useQuery({ queryKey: ['status'], queryFn: api.status })
   const { data: teamList } = useQuery({ queryKey: ['teams'], queryFn: api.teams })
-  const { data: projectList } = useQuery({ queryKey: ['projects', { archived: false }], queryFn: () => api.projects() })
+  const { data: projectList } = useQuery({
+    queryKey: ['projects', { archived: false, surface: 'metrics' }],
+    queryFn: () => api.projects(false, 'metrics'),
+  })
   const filters = { team, project_id: projectId }
   const metrics = useQuery({
     queryKey: ['metrics', months, offset, team, projectId],

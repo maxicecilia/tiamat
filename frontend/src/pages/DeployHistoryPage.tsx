@@ -20,7 +20,10 @@ export default function DeployHistoryPage() {
   const [projectName, setProjectName] = useState(ALL_PROJECTS)
   const [environment, setEnvironment] = useState<string | null>(null)
 
-  const { data: projects } = useQuery({ queryKey: ['projects', { archived: false }], queryFn: () => api.projects() })
+  const { data: projects } = useQuery({
+    queryKey: ['projects', { archived: false, surface: 'deploys' }],
+    queryFn: () => api.projects(false, 'deploys'),
+  })
   const { data: presets } = useQuery({ queryKey: ['workflow-presets'], queryFn: api.workflowPresets })
   // Starred first, like everywhere else.
   const projectNames = useMemo(

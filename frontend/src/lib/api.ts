@@ -52,7 +52,16 @@ export type PrQueue = Record<QueueSection, QueuePr[]> & {
   truncated: { project_id: number; repo: string }[]
 }
 
-export type Project = {
+/** Dashboard surfaces a project can be shown on (see api/projects_scope.py). */
+export const SURFACES = [
+  { key: 'queue', flag: 'show_in_queue', label: 'PR Queue' },
+  { key: 'deploys', flag: 'show_in_deploys', label: 'Deploys & pending changes' },
+  { key: 'metrics', flag: 'show_in_metrics', label: 'Metrics' },
+] as const
+export type Surface = (typeof SURFACES)[number]['key']
+type ShowIn = Record<(typeof SURFACES)[number]['flag'], boolean>
+
+export type Project = ShowIn & {
   id: number
   repo: string
   name: string
@@ -69,7 +78,7 @@ export type Project = {
   teams: Team[]
 }
 
-export type ProjectInput = {
+export type ProjectInput = ShowIn & {
   repo: string
   name?: string | null
   teams: string[]
@@ -391,8 +400,14 @@ const json = (method: string, body: unknown): RequestInit => ({
 })
 
 export const api = {
-  projects: (includeArchived = false) =>
-    request<Project[]>(`/projects${includeArchived ? '?include_archived=true' : ''}`),
+  /** `surface` limits the list to projects shown there (never archived ones). */
+  projects: (includeArchived = false, surface?: Surface) => {
+    const params = new URLSearchParams()
+    if (includeArchived) params.set('include_archived', 'true')
+    if (surface) params.set('surface', surface)
+    const qs = params.toString()
+    return request<Project[]>(`/projects${qs ? `?${qs}` : ''}`)
+  },
   createProject: (data: ProjectInput) => request<Project>('/projects', json('POST', data)),
   updateProject: (id: number, data: Partial<ProjectInput> & { archived?: boolean; starred?: boolean }) =>
     request<Project>(`/projects/${id}`, json('PATCH', data)),
