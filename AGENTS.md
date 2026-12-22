@@ -10,7 +10,7 @@ A Python CLI tool for managing GitHub repositories across an organization. Tiama
 | File | Description |
 |------|-------------|
 | `main.py` | Entry point; defines `cli` Click group, `TiamatContext`, `check`, `createpr`, `list`, `settings` commands, and wires all sub-command registrations |
-| `pyproject.toml` | Project metadata and dependencies (click, rich, requests, dotenv, ipython) |
+| `pyproject.toml` | Project metadata and dependencies (click, rich, requests, dotenv, fastapi, sqlmodel, alembic; ipython is dev-only) |
 | `README.md` | User-facing setup and usage documentation |
 | `.env` | Local environment variables (never committed); see README for required keys |
 | `.python-version` | Pins the Python interpreter version for `uv` |
