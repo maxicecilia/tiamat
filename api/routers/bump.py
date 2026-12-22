@@ -24,6 +24,8 @@ def _project(session, project_id: int) -> Project:
     project = session.get(Project, project_id)
     if not project or project.archived:
         raise HTTPException(404, "Project not found")
+    if not project.show_in_deploys:
+        raise HTTPException(422, f"{project.name} is not shown on Deploys")
     if not gh.is_configured():
         raise HTTPException(503, "GITHUB_TOKEN is not set")
     return project

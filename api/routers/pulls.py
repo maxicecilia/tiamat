@@ -1,18 +1,19 @@
 from typing import Literal
 
 from fastapi import APIRouter, HTTPException
-from sqlmodel import Field, SQLModel, col, select
+from sqlmodel import Field, SQLModel
 
 from api import pulls, queue
 from api.db import SessionDep
 from api.models import Project
+from api.projects_scope import Surface, active_projects
 from services import github_api as gh
 
 router = APIRouter(tags=["pull requests"])
 
 
 class CheckRequest(SQLModel):
-    project_ids: list[int] | None = None  # None = every active project
+    project_ids: list[int] | None = None  # None = every project shown on Deploys
     base: str | None = None  # override each project's base branch
     head: str | None = None
 
@@ -35,17 +36,10 @@ class CreatePullsRequest(SQLModel):
     notify_slack: bool = False  # pinging a developer group is opt-in
 
 
-def _projects(session, ids: list[int] | None) -> list[Project]:
-    query = (
-        select(Project)
-        .where(Project.archived.is_(False))
-        .order_by(Project.starred.desc(), Project.name)
-    )
-    if ids is not None:
-        query = query.where(col(Project.id).in_(ids))
-    projects = list(session.exec(query))
+def _projects(session, surface: Surface, ids: list[int] | None) -> list[Project]:
+    projects = active_projects(session, surface, ids=ids)
     if ids is not None and len(projects) != len(set(ids)):
-        raise HTTPException(404, "Some projects were not found or are archived")
+        raise HTTPException(404, "Some projects were not found, are archived or are hidden here")
     return projects
 
 
@@ -60,7 +54,7 @@ def check_pending(data: CheckRequest, session: SessionDep):
     _require_github()
     base = (data.base or "").strip() or None
     head = (data.head or "").strip() or None
-    return pulls.check(_projects(session, data.project_ids), base, head)
+    return pulls.check(_projects(session, "deploys", data.project_ids), base, head)
 
 
 @router.post("/pull-requests")
@@ -72,7 +66,7 @@ def create_pull_requests(data: CreatePullsRequest, session: SessionDep):
         raise HTTPException(422, "Select at least one project")
     branches = {t.project_id: (t.base.strip(), t.head.strip()) for t in data.targets}
     return pulls.create_pull_requests(
-        _projects(session, list(branches)), data.notify_slack, branches
+        _projects(session, "deploys", list(branches)), data.notify_slack, branches
     )
 
 
@@ -83,7 +77,7 @@ def pr_queue(session: SessionDep, refresh: bool = False):
     rebuilds it from GitHub."""
     _require_github()
     try:
-        return queue.cached_queue(_projects(session, None), refresh)
+        return queue.cached_queue(_projects(session, "queue", None), refresh)
     except gh.GitHubUncertain as exc:
         raise HTTPException(504, f"GitHub: {exc}") from None
     except gh.GitHubError as exc:
