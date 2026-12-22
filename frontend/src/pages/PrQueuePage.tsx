@@ -61,7 +61,7 @@ const CI_OPTIONS = {
   success: 'CI passing',
   failure: 'CI failing',
   pending: 'CI running',
-  none: 'No CI',
+  none: 'CI unknown',
 } as const
 const DECISION_OPTIONS = {
   all: 'Any review decision',
@@ -561,7 +561,12 @@ function CiStatus({ state }: { state: QueuePr['ci_state'] }) {
         </span>
       )
     default:
-      return <span className="text-muted-foreground">No CI</span>
+      // Also what a token without Checks/Commit statuses read access gets back.
+      return (
+        <span className="text-muted-foreground" title="No checks reported, or the token can't read them">
+          CI unknown
+        </span>
+      )
   }
 }
 

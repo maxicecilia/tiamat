@@ -549,10 +549,14 @@ def test_pull_details_maps_reviews_threads_and_comments(gql):
                                 ],
                             },
                             "comments": {
-                                "totalCount": 2,
+                                "totalCount": 3,
                                 "nodes": [
                                     {"createdAt": "2026-11-04T10:00:00Z", "author": None},
                                     {"createdAt": "2026-11-01T10:00:00Z", "author": {"login": "bob"}},
+                                    {
+                                        "createdAt": "2026-11-06T10:00:00Z",
+                                        "author": {"login": "github-actions", "__typename": "Bot"},
+                                    },
                                 ],
                             },
                             "commits": {
