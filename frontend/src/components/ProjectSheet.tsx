@@ -88,6 +88,7 @@ export function ProjectSheet({ open, onOpenChange, project }: Props) {
       qc.invalidateQueries({ queryKey: ['tags'] })
       qc.invalidateQueries({ queryKey: ['teams'] })
       qc.invalidateQueries({ queryKey: ['deploys'] })
+      qc.invalidateQueries({ queryKey: ['pr-queue'] })
       toast.success(isEdit ? `Saved ${p.name}` : `Added ${p.name}`)
       onOpenChange(false)
     },

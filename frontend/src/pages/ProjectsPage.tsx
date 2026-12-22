@@ -49,6 +49,7 @@ export default function ProjectsPage() {
     qc.invalidateQueries({ queryKey: ['tags'] })
     qc.invalidateQueries({ queryKey: ['teams'] })
     qc.invalidateQueries({ queryKey: ['deploys'] })
+    qc.invalidateQueries({ queryKey: ['pr-queue'] })
   }
   const archive = useMutation({
     mutationFn: (p: Project) => api.updateProject(p.id, { archived: !p.archived }),

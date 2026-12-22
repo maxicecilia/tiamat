@@ -78,7 +78,8 @@ def create_pull_requests(data: CreatePullsRequest, session: SessionDep):
 
 @router.get("/pr-queue")
 def pr_queue(session: SessionDep):
-    """Open PRs across active projects: others' to review, mine with feedback, mine approved."""
+    """Open PRs across active projects: mine (ready, needing action, waiting), others' that
+    need my review, ones I reviewed, and the rest."""
     _require_github()
     try:
         return queue.build_queue(_projects(session, None))
