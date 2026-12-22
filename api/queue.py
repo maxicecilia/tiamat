@@ -4,11 +4,17 @@ Live from GitHub GraphQL in two passes: a slim pass over every repo (grouped by 
 in chunks, paged up to MAX_PAGES), then review details for your own PRs and for others'
 PRs you commented on. "You" is the GITHUB_TOKEN user. Drafts and bot PRs are returned
 flagged (`draft`, `is_bot`); the UI hides them by default.
+
+`cached_queue` keeps the last result for CACHE_TTL seconds (one build at a time, shared by
+concurrent requests); `fetched_at` stays the time it was built.
 """
 
 import logging
+import os
+import threading
+import time
 from collections import defaultdict
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import UTC, datetime
 
 import requests
@@ -23,6 +29,7 @@ CHUNK = 10  # repos per pass-1 query; a chunk that times out is split in half an
 MAX_PAGES = 10  # pass-1 pages per repo (of gh.OPEN_PULLS_PAGE); beyond that it is "truncated"
 DETAILS_CHUNK = 100  # PR ids per pass-2 query (GitHub's `nodes` limit)
 DEPENDABOT_LOGINS = {"dependabot", "dependabot[bot]", "app/dependabot"}
+CACHE_TTL = 90  # seconds
 
 
 def is_dependabot(author: dict | None) -> bool:
@@ -337,3 +344,73 @@ def build_queue(projects: list[Project]) -> dict:
 
 def _error(target: dict, message: str) -> dict:
     return {"project_id": target["project_id"], "repo": target["repo"], "error": message}
+
+
+# --- cache -------------------------------------------------------------------------------
+
+_cache_lock = threading.Lock()
+_cache: dict = {}  # "key", "expires", "result" of the last build
+_building: dict[tuple, Future] = {}
+# Bumped by invalidate_cache/drop_pull: a build started before it is not stored.
+_generation = 0
+
+
+def _cache_key(projects: list[Project]) -> tuple:
+    snapshots = sorted(
+        (s["project_id"], s["project_name"], s["repo"], s["base"], s["head"], tuple(s["teams"]))
+        for s in map(_snapshot, projects)
+    )
+    return hash(os.getenv("GITHUB_TOKEN", "")), tuple(snapshots)
+
+
+def cached_queue(projects: list[Project], refresh: bool = False) -> dict:
+    """build_queue, served from the cache when it is younger than CACHE_TTL and was built for
+    the same projects and token. `refresh` skips the cache, though it still joins a build
+    already running for the same projects (that one is fresh too)."""
+    key = _cache_key(projects)
+    with _cache_lock:
+        if not refresh and _cache.get("key") == key and time.monotonic() < _cache["expires"]:
+            return _cache["result"]
+        generation = _generation
+        future = _building.get((key, generation))
+        owner = future is None
+        if owner:
+            future = _building[(key, generation)] = Future()
+    if not owner:
+        return future.result()
+    try:
+        result = build_queue(projects)
+    except BaseException as exc:
+        future.set_exception(exc)
+        raise
+    finally:
+        with _cache_lock:
+            _building.pop((key, generation), None)
+    with _cache_lock:
+        if generation == _generation:
+            _cache.update(key=key, expires=time.monotonic() + CACHE_TTL, result=result)
+    future.set_result(result)
+    return result
+
+
+def invalidate_cache() -> None:
+    global _generation
+    with _cache_lock:
+        _generation += 1
+        _cache.clear()
+
+
+def drop_pull(repo: str, number: int) -> None:
+    """Take a merged PR out of the cached queue so its card goes away at once."""
+    global _generation
+    with _cache_lock:
+        _generation += 1
+        result = _cache.get("result")
+        if result is None:
+            return
+        _cache["result"] = {
+            name: [r for r in rows if not (r["repo"] == repo and r["number"] == number)]
+            if name in SECTIONS
+            else rows
+            for name, rows in result.items()
+        }

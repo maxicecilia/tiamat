@@ -3,7 +3,7 @@ from types import SimpleNamespace
 import pytest
 import requests
 
-from api import queue
+from api import pulls, queue
 from services import github_api as gh
 
 ME = "me"
@@ -590,3 +590,104 @@ def test_pr_queue_all_chunks_failed(client, github, monkeypatch, exc, status):
 
     monkeypatch.setattr(gh, "list_open_pulls", fail)
     assert client.get("/api/pr-queue").status_code == status
+
+
+# --- cache ------------------------------------------------------------------------------
+
+
+@pytest.fixture
+def builds(monkeypatch):
+    calls = []
+
+    def build(projects):
+        calls.append([p.repo for p in projects])
+        return {"fetched_at": f"build {len(calls)}", "mine_ready": [], "others": []}
+
+    monkeypatch.setattr(queue, "build_queue", build)
+    return calls
+
+
+def test_queue_is_cached_until_refresh_or_expiry(builds, monkeypatch):
+    projects = [_project(1, "acme/api")]
+    assert queue.cached_queue(projects)["fetched_at"] == "build 1"
+    assert queue.cached_queue(projects)["fetched_at"] == "build 1"
+    assert queue.cached_queue(projects, refresh=True)["fetched_at"] == "build 2"
+    assert queue.cached_queue([_project(1, "acme/api", head="develop")])["fetched_at"] == "build 3"
+    clock = queue.time.monotonic() + queue.CACHE_TTL + 1
+    monkeypatch.setattr(queue.time, "monotonic", lambda: clock)
+    assert queue.cached_queue([_project(1, "acme/api", head="develop")])["fetched_at"] == "build 4"
+
+
+def test_concurrent_requests_share_one_build(monkeypatch):
+    import threading
+
+    started, release, calls = threading.Event(), threading.Event(), []
+
+    def slow_build(projects):
+        calls.append(1)
+        started.set()
+        release.wait(5)
+        return {"fetched_at": "once"}
+
+    monkeypatch.setattr(queue, "build_queue", slow_build)
+    projects = [_project(1, "acme/api")]
+    results = []
+    first = threading.Thread(target=lambda: results.append(queue.cached_queue(projects)))
+    first.start()
+    started.wait(5)
+    second = threading.Thread(target=lambda: results.append(queue.cached_queue(projects, True)))
+    second.start()
+    release.set()
+    first.join(5)
+    second.join(5)
+    assert results == [{"fetched_at": "once"}] * 2
+    assert calls == [1]
+
+
+def test_failed_build_is_not_cached(monkeypatch):
+    outcomes = [gh.GitHubError("Bad", 502), {"fetched_at": "ok"}]
+
+    def build(projects):
+        outcome = outcomes.pop(0)
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+
+    monkeypatch.setattr(queue, "build_queue", build)
+    with pytest.raises(gh.GitHubError):
+        queue.cached_queue([_project(1, "acme/api")])
+    assert queue.cached_queue([_project(1, "acme/api")]) == {"fetched_at": "ok"}
+
+
+def test_project_changes_invalidate_the_cache(client, builds):
+    client.get("/api/pr-queue")
+    client.get("/api/pr-queue")
+    assert len(builds) == 1
+    api = next(p for p in client.get("/api/projects").json() if p["repo"] == "acme/api")
+    client.patch(f"/api/projects/{api['id']}", json={"description": "touched"})
+    client.get("/api/pr-queue")
+    assert len(builds) == 2
+    assert client.get("/api/pr-queue?refresh=1").json()["fetched_at"] == "build 3"
+
+
+def test_merged_pr_leaves_the_cached_queue_at_once(client, monkeypatch):
+    api = next(p for p in client.get("/api/projects").json() if p["repo"] == "acme/api")
+    rows = [
+        {"repo": "acme/api", "number": 9, "project_id": api["id"]},
+        {"repo": "acme/web", "number": 9, "project_id": 0},
+    ]
+    built = []
+    monkeypatch.setattr(
+        queue, "build_queue", lambda p: built.append(1) or {"fetched_at": "t", "mine_ready": rows}
+    )
+    monkeypatch.setattr(gh, "is_configured", lambda: True)
+    monkeypatch.setattr(
+        pulls, "merge", lambda *a: {"merged": True, "sha": "s", "url": "u", "number": 9}
+    )
+    assert len(client.get("/api/pr-queue").json()["mine_ready"]) == 2
+    res = client.post(f"/api/projects/{api['id']}/pulls/9/merge", json={"sha": "abc"})
+    assert res.status_code == 200
+    out = client.get("/api/pr-queue").json()
+    assert out["mine_ready"] == [rows[1]]
+    assert out["fetched_at"] == "t"
+    assert len(built) == 1

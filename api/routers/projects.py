@@ -3,6 +3,7 @@ from sqlalchemy import func
 from sqlalchemy.exc import IntegrityError
 from sqlmodel import Session, select
 
+from api import queue
 from api.db import SessionDep
 from api.labels import resolve_tags, resolve_teams
 from api.models import Project, Tag, Team, utcnow
@@ -56,6 +57,7 @@ def create_project(data: ProjectCreate, session: SessionDep):
     except IntegrityError:
         session.rollback()
         raise HTTPException(409, "Conflicting update, please retry") from None
+    queue.invalidate_cache()
     session.refresh(project)
     return project
 
@@ -94,6 +96,7 @@ def update_project(project_id: int, data: ProjectUpdate, session: SessionDep):
     except IntegrityError:
         session.rollback()
         raise HTTPException(409, "Conflicting update, please retry") from None
+    queue.invalidate_cache()
     session.refresh(project)
     return project
 
@@ -102,3 +105,4 @@ def update_project(project_id: int, data: ProjectUpdate, session: SessionDep):
 def delete_project(project_id: int, session: SessionDep):
     session.delete(_get(session, project_id))
     session.commit()
+    queue.invalidate_cache()
