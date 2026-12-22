@@ -989,7 +989,6 @@ dependencies = [
     { name = "click" },
     { name = "dotenv" },
     { name = "fastapi" },
-    { name = "ipython" },
     { name = "requests" },
     { name = "rich" },
     { name = "sqlmodel" },
@@ -999,6 +998,7 @@ dependencies = [
 [package.dev-dependencies]
 dev = [
     { name = "httpx" },
+    { name = "ipython" },
     { name = "pytest" },
     { name = "ruff" },
 ]
@@ -1009,7 +1009,6 @@ requires-dist = [
     { name = "click", specifier = ">=8.1.8" },
     { name = "dotenv", specifier = ">=0.9.9" },
     { name = "fastapi", specifier = ">=0.163.2" },
-    { name = "ipython", specifier = ">=9.1.0" },
     { name = "requests", specifier = ">=2.32.3" },
     { name = "rich", specifier = ">=14.0.0" },
     { name = "sqlmodel", specifier = ">=0.0.50" },
@@ -1019,6 +1018,7 @@ requires-dist = [
 [package.metadata.requires-dev]
 dev = [
     { name = "httpx", specifier = ">=0.28.1" },
+    { name = "ipython", specifier = ">=9.1.0" },
     { name = "pytest", specifier = ">=9.2.0" },
     { name = "ruff", specifier = ">=0.17.5" },
 ]
