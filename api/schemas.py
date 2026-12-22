@@ -59,7 +59,8 @@ class ProjectBase(SQLModel):
     base_branch: str = Field(default="main", min_length=1)
     head_branch: str = Field(default="release", min_length=1)
     description: str | None = None
-    # Branches, environments and workflow version only matter while show_in_deploys is on.
+    # Branches matter on Deploys and the PR Queue (release-flow PRs); environments and
+    # workflow version only on Deploys. All have defaults, so a metrics-only project needs none.
     deploy_environments: list[str] | None = None
     show_in_queue: bool = True
     show_in_deploys: bool = True

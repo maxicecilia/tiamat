@@ -16,7 +16,7 @@ import {
   SheetTitle,
 } from '@/components/ui/sheet'
 import { Textarea } from '@/components/ui/textarea'
-import { api, type Project, type ProjectInput } from '@/lib/api'
+import { api, type Project, type ProjectInput, SURFACES } from '@/lib/api'
 
 type Props = {
   open: boolean
@@ -35,6 +35,9 @@ const empty: ProjectInput = {
   description: null,
   deploy_environments: null,
   tags: [],
+  show_in_queue: true,
+  show_in_deploys: true,
+  show_in_metrics: true,
 }
 
 function toForm(p: Project): ProjectInput {
@@ -48,6 +51,9 @@ function toForm(p: Project): ProjectInput {
     description: p.description,
     deploy_environments: p.deploy_environments,
     tags: p.tags.map((t) => t.name),
+    show_in_queue: p.show_in_queue,
+    show_in_deploys: p.show_in_deploys,
+    show_in_metrics: p.show_in_metrics,
   }
 }
 
@@ -89,6 +95,7 @@ export function ProjectSheet({ open, onOpenChange, project }: Props) {
       qc.invalidateQueries({ queryKey: ['teams'] })
       qc.invalidateQueries({ queryKey: ['deploys'] })
       qc.invalidateQueries({ queryKey: ['pr-queue'] })
+      qc.invalidateQueries({ queryKey: ['metrics'] })
       toast.success(isEdit ? `Saved ${p.name}` : `Added ${p.name}`)
       onOpenChange(false)
     },
@@ -182,75 +189,122 @@ export function ProjectSheet({ open, onOpenChange, project }: Props) {
               />
             </Field>
 
-            <fieldset className="flex flex-col gap-4 rounded-lg border p-4">
-              <legend className="px-1 text-sm font-medium">Release workflow</legend>
-              <Field
-                label="Workflow version"
-                htmlFor="workflow-version"
-                hint={
-                  form.workflow_version === 'v2'
-                    ? 'v2: release.<env>.yml creates the release itself and only takes the branch.'
-                    : 'v1: classic deploy workflows; releases are created with bump.'
-                }
-              >
-                <Select
-                  value={form.workflow_version}
-                  onValueChange={(v) => changeVersion(v as ProjectInput['workflow_version'])}
-                >
-                  <SelectTrigger id="workflow-version" aria-label="Workflow version" className="w-full">
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value="v1">v1</SelectItem>
-                    <SelectItem value="v2">v2</SelectItem>
-                  </SelectContent>
-                </Select>
-              </Field>
-
-              <div className="grid grid-cols-2 gap-3">
-                <Field label="Base branch" htmlFor="base">
-                  <Input
-                    id="base"
-                    required
-                    value={form.base_branch}
-                    onChange={(e) => set('base_branch', e.target.value.trim())}
-                  />
-                </Field>
-                <Field label="Head branch" htmlFor="head">
-                  <Input
-                    id="head"
-                    required
-                    value={form.head_branch}
-                    onChange={(e) => set('head_branch', e.target.value.trim())}
-                  />
-                </Field>
+            <fieldset className="flex flex-col gap-3 rounded-lg border p-4">
+              <legend className="px-1 text-sm font-medium">Show in</legend>
+              <div className="flex flex-col gap-2">
+                {SURFACES.map(({ flag, label }) => (
+                  <label key={flag} className="flex items-center gap-2 text-sm">
+                    <Checkbox checked={form[flag]} onCheckedChange={(c) => set(flag, c)} />
+                    {label}
+                  </label>
+                ))}
               </div>
+              <div className="flex items-center gap-3">
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  disabled={!form.show_in_queue && !form.show_in_deploys && form.show_in_metrics}
+                  onClick={() =>
+                    setForm((f) => ({ ...f, show_in_queue: false, show_in_deploys: false, show_in_metrics: true }))
+                  }
+                >
+                  Metrics only
+                </Button>
+                <p className="text-xs text-muted-foreground">For repos that only count toward release metrics.</p>
+              </div>
+              {!form.show_in_queue && !form.show_in_deploys && !form.show_in_metrics && (
+                <p role="alert" className="text-xs text-destructive">
+                  Not shown anywhere: this project only appears here in Settings.
+                </p>
+              )}
+            </fieldset>
 
-              <div role="group" aria-labelledby="deploy-envs-label" className="flex flex-col gap-2">
-                <Label id="deploy-envs-label">Deploy environments</Label>
-                {presetsError ? (
-                  <p className="text-xs text-destructive">Could not load presets: {presetsError.message}</p>
-                ) : !presets ? (
-                  <p className="text-xs text-muted-foreground">Loading environments…</p>
-                ) : environments.length === 0 ? (
+            {!form.show_in_deploys && !form.show_in_queue ? (
+              <p className="text-xs text-muted-foreground">
+                Branches, deploy environments and workflow version only matter on Deploys and the PR Queue.
+              </p>
+            ) : (
+              <fieldset className="flex flex-col gap-4 rounded-lg border p-4">
+                <legend className="px-1 text-sm font-medium">Release workflow</legend>
+                {!form.show_in_deploys && (
                   <p className="text-xs text-muted-foreground">
-                    No {form.workflow_version} presets yet. Add them in Settings → Workflows.
+                    The PR Queue uses the branches to spot release PRs. Workflow version and environments only matter
+                    on Deploys.
                   </p>
-                ) : (
-                  <div className="flex flex-wrap gap-4">
-                    {environments.map((env) => (
-                      <label key={env} className="flex items-center gap-2 text-sm">
-                        <Checkbox
-                          checked={allEnvs || !!form.deploy_environments?.includes(env)}
-                          onCheckedChange={(c) => toggleEnv(env, c)}
-                        />
-                        {env}
-                      </label>
-                    ))}
+                )}
+                {form.show_in_deploys && (
+                  <Field
+                    label="Workflow version"
+                    htmlFor="workflow-version"
+                    hint={
+                      form.workflow_version === 'v2'
+                        ? 'v2: release.<env>.yml creates the release itself and only takes the branch.'
+                        : 'v1: classic deploy workflows; releases are created with bump.'
+                    }
+                  >
+                    <Select
+                      value={form.workflow_version}
+                      onValueChange={(v) => changeVersion(v as ProjectInput['workflow_version'])}
+                    >
+                      <SelectTrigger id="workflow-version" aria-label="Workflow version" className="w-full">
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="v1">v1</SelectItem>
+                        <SelectItem value="v2">v2</SelectItem>
+                      </SelectContent>
+                    </Select>
+                  </Field>
+                )}
+
+                <div className="grid grid-cols-2 gap-3">
+                  <Field label="Base branch" htmlFor="base">
+                    <Input
+                      id="base"
+                      required
+                      value={form.base_branch}
+                      onChange={(e) => set('base_branch', e.target.value.trim())}
+                    />
+                  </Field>
+                  <Field label="Head branch" htmlFor="head">
+                    <Input
+                      id="head"
+                      required
+                      value={form.head_branch}
+                      onChange={(e) => set('head_branch', e.target.value.trim())}
+                    />
+                  </Field>
+                </div>
+
+                {form.show_in_deploys && (
+                  <div role="group" aria-labelledby="deploy-envs-label" className="flex flex-col gap-2">
+                    <Label id="deploy-envs-label">Deploy environments</Label>
+                    {presetsError ? (
+                      <p className="text-xs text-destructive">Could not load presets: {presetsError.message}</p>
+                    ) : !presets ? (
+                      <p className="text-xs text-muted-foreground">Loading environments…</p>
+                    ) : environments.length === 0 ? (
+                      <p className="text-xs text-muted-foreground">
+                        No {form.workflow_version} presets yet. Add them in Settings → Workflows.
+                      </p>
+                    ) : (
+                      <div className="flex flex-wrap gap-4">
+                        {environments.map((env) => (
+                          <label key={env} className="flex items-center gap-2 text-sm">
+                            <Checkbox
+                              checked={allEnvs || !!form.deploy_environments?.includes(env)}
+                              onCheckedChange={(c) => toggleEnv(env, c)}
+                            />
+                            {env}
+                          </label>
+                        ))}
+                      </div>
+                    )}
                   </div>
                 )}
-              </div>
-            </fieldset>
+              </fieldset>
+            )}
           </div>
 
           <SheetFooter className="flex-row justify-end">

@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { Archive, ArchiveRestore, MoreHorizontal, Pencil, Plus, Trash2 } from 'lucide-react'
+import { Archive, ArchiveRestore, BarChart3, EyeOff, GitPullRequest, MoreHorizontal, Pencil, Plus, Rocket, Trash2 } from 'lucide-react'
 import { useMemo, useState } from 'react'
 import { toast } from 'sonner'
 import { ConfirmDialog } from '@/components/ConfirmDialog'
@@ -26,7 +26,7 @@ import {
   TableHeader,
   TableRow,
 } from '@/components/ui/table'
-import { api, type Project } from '@/lib/api'
+import { api, type Project, type Surface, SURFACES } from '@/lib/api'
 import { cn } from '@/lib/utils'
 
 export default function ProjectsPage() {
@@ -39,6 +39,7 @@ export default function ProjectsPage() {
   const [search, setSearch] = useState('')
   const [team, setTeam] = useState<string | null>(null)
   const [starredOnly, setStarredOnly] = useState(false)
+  const [surface, setSurface] = useState<Surface | null>(null)
   const [editing, setEditing] = useState<Project | null>(null)
   const [sheetOpen, setSheetOpen] = useState(false)
   const [sheetKey, setSheetKey] = useState(0)
@@ -86,13 +87,14 @@ export default function ProjectsPage() {
     return (projects ?? []).filter(
       (p) =>
         (!starredOnly || p.starred) &&
+        (!surface || p[`show_in_${surface}`]) &&
         (!activeTeam || p.teams.some((t) => t.name === activeTeam)) &&
         (!q ||
           p.repo.toLowerCase().includes(q) ||
           p.name.toLowerCase().includes(q) ||
           p.tags.some((t) => t.name.includes(q))),
     )
-  }, [projects, search, activeTeam, starredOnly])
+  }, [projects, search, activeTeam, starredOnly, surface])
 
   return (
     <div className="flex flex-col gap-6">
@@ -131,6 +133,22 @@ export default function ProjectsPage() {
                 )}
               >
                 {t ?? 'all'}
+              </button>
+            ))}
+          </div>
+          <div className="flex flex-wrap items-center gap-1" role="group" aria-label="Shown on">
+            <span className="mr-1 text-xs text-muted-foreground">Shown on</span>
+            {[null, ...SURFACES.map((s) => s.key)].map((s) => (
+              <button
+                key={s ?? 'any'}
+                aria-pressed={surface === s}
+                onClick={() => setSurface(s)}
+                className={cn(
+                  'rounded-full border px-3 py-0.5 text-xs',
+                  surface === s ? 'bg-primary text-primary-foreground' : 'hover:bg-muted',
+                )}
+              >
+                {s ? SURFACE_SHORT[s] : 'any'}
               </button>
             ))}
           </div>
@@ -185,6 +203,7 @@ export default function ProjectsPage() {
                             archived
                           </Badge>
                         )}
+                        <ShownOn project={p} />
                       </div>
                       <a
                         href={`https://github.com/${p.repo}`}
@@ -275,6 +294,35 @@ export default function ProjectsPage() {
         onConfirm={() => deleting && remove.mutate(deleting)}
       />
     </div>
+  )
+}
+
+const SURFACE_SHORT: Record<Surface, string> = { queue: 'PR Queue', deploys: 'Deploys', metrics: 'Metrics' }
+const SURFACE_ICON = { queue: GitPullRequest, deploys: Rocket, metrics: BarChart3 }
+
+/** Nothing when shown everywhere; otherwise a badge or the surfaces it is shown on. */
+function ShownOn({ project }: { project: Project }) {
+  const shown = SURFACES.filter((s) => project[s.flag])
+  if (shown.length === SURFACES.length) return null
+  if (shown.length === 0)
+    return (
+      <Badge variant="destructive" className="ml-2" title="Not shown on PR Queue, Deploys or Metrics">
+        <EyeOff /> hidden
+      </Badge>
+    )
+  if (shown.length === 1 && shown[0].key === 'metrics')
+    return (
+      <Badge variant="secondary" className="ml-2" title="Shown on Metrics only">
+        metrics only
+      </Badge>
+    )
+  return (
+    <span className="ml-2 flex items-center gap-1 text-muted-foreground" title={`Shown on ${shown.map((s) => SURFACE_SHORT[s.key]).join(', ')}`}>
+      {shown.map((s) => {
+        const Icon = SURFACE_ICON[s.key]
+        return <Icon key={s.key} className="size-3.5" aria-label={SURFACE_SHORT[s.key]} />
+      })}
+    </span>
   )
 }
 
