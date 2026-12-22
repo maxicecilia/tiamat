@@ -151,6 +151,7 @@ class ReleaseRead(SQLModel):
     name: str | None = None
     url: str | None = None
     published_at: datetime
+    prerelease: bool = False
 
 
 class DeployTarget(SQLModel):

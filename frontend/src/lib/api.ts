@@ -229,6 +229,8 @@ export type ReleaseRow = {
   released_at: string
   lead_time_days: number | null
   is_failed: boolean
+  /** GitHub prerelease: listed, but not counted in any metric. */
+  prerelease: boolean
   tickets: string[]
   /** Teams this release counts for (shared projects are split by commit Jira keys). */
   teams: string[]
