@@ -173,7 +173,7 @@ def sync(
     """Start a release sync in the background; poll /releases/sync/latest for the result."""
     if not gh.is_configured():
         raise HTTPException(503, "GITHUB_TOKEN is not set")
-    run, created = releases.start_run(session, months)
+    run, created = releases.start_run(session, months, project_id)
     if created:
         background.add_task(_run_sync, run.id, project_id, months)
     return run
@@ -182,3 +182,9 @@ def sync(
 @router.get("/releases/sync/latest", response_model=SyncRunRead | None)
 def latest_sync(session: SessionDep):
     return releases.latest_run(session)
+
+
+@router.get("/releases/sync/last-full", response_model=SyncRunRead | None)
+def last_full_sync(session: SessionDep):
+    """The newest finished sync of every project: how fresh the release data is."""
+    return releases.last_full_sync(session)

@@ -158,13 +158,16 @@ def _compute_lead_time(job):
 _start_lock = threading.Lock()
 
 
-def start_run(session: Session, months: int) -> tuple[SyncRun, bool]:
-    """Create a "running" SyncRun, or return the one already running. -> (run, created)"""
+def start_run(
+    session: Session, months: int, project_id: int | None = None
+) -> tuple[SyncRun, bool]:
+    """Create a "running" SyncRun, or return the one already running. -> (run, created)
+    `project_id` marks a one-project run (None = every project)."""
     with _start_lock:
         current = latest_run(session)
         if is_running(current):
             return current, False
-        run = SyncRun(kind="releases", details={"months": months})
+        run = SyncRun(kind="releases", details={"months": months, "project_id": project_id})
         session.add(run)
         session.commit()
         session.refresh(run)
@@ -197,7 +200,12 @@ def sync_releases(
             details = {"errors": {"sync": str(exc)}, "lead_time_errors": 0}
             run.status = "error"
         run.finished_at = utcnow()
-        run.details = {"months": months, "projects": len(targets), **details}
+        run.details = {
+            "project_id": (run.details or {}).get("project_id"),
+            "months": months,
+            "projects": len(targets),
+            **details,
+        }
         session.add(run)
         session.commit()
         session.refresh(run)
@@ -285,6 +293,17 @@ def latest_run(session: Session) -> SyncRun | None:
     if run and run.status == "running" and not is_running(run):
         fail_run(session, run, "Interrupted (Tiamat stopped during the sync)")
     return run
+
+
+def last_full_sync(session: Session) -> SyncRun | None:
+    """The newest release sync of every project that finished (fully or partly): what the
+    stored releases are as fresh as."""
+    runs = session.exec(
+        select(SyncRun)
+        .where(SyncRun.kind == "releases", col(SyncRun.status).in_(("success", "partial")))
+        .order_by(col(SyncRun.id).desc())
+    )
+    return next((r for r in runs if (r.details or {}).get("project_id") is None), None)
 
 
 def fail_run(session: Session, run: SyncRun, message: str) -> None:

@@ -3,6 +3,7 @@ import { ArrowDown, ArrowUp, CircleCheck, CircleX, Download, Info, RefreshCw, Tr
 import { useState } from 'react'
 import { useSearchParams } from 'react-router-dom'
 import { BugsSection } from '@/components/BugsSection'
+import { SyncFailedNote } from '@/components/SyncFailedNote'
 import { TeamChart, type TeamPoint } from '@/components/charts/TeamChart'
 import { Button } from '@/components/ui/button'
 import { Card, CardAction, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
@@ -159,7 +160,7 @@ export default function MetricsPage() {
   const series = [overall, ...teams.filter((t) => t !== overall)]
   const colors = team ? undefined : { [overall]: OVERALL_COLOR }
   const noLeadTimes = !!s && s.deploys > 0 && s.lead_time_samples === 0
-  const syncedMonths = sync.latest?.details.months
+  const syncedMonths = sync.synced?.details.months
   const period = m ? windowLabel(m) : ''
   const chart = (key: keyof MonthlyMetric, props: Omit<Parameters<typeof TeamChart>[0], 'points' | 'teams'>) =>
     m ? (
@@ -184,9 +185,9 @@ export default function MetricsPage() {
           </p>
         </div>
         <div className="flex items-center gap-3">
-          {sync.latest?.finished_at && (
-            <span className="text-xs text-muted-foreground" title={formatDateTime(sync.latest.finished_at)}>
-              Data updated {timeAgo(sync.latest.finished_at)}
+          {sync.synced?.finished_at && (
+            <span className="text-xs text-muted-foreground" title={formatDateTime(sync.synced.finished_at)}>
+              Data updated {timeAgo(sync.synced.finished_at)}
             </span>
           )}
           <Button
@@ -252,6 +253,8 @@ export default function MetricsPage() {
           </span>
         )}
       </div>
+
+      <SyncFailedNote run={sync.latest} label="Last release refresh" />
 
       {(noLeadTimes || (syncedMonths !== undefined && syncedMonths < months + offset)) && (
         <div className="flex gap-2 rounded-lg border bg-muted/40 p-3 text-sm text-muted-foreground">
