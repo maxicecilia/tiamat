@@ -23,6 +23,7 @@ from sqlmodel import Session, select
 
 from api.attribution import release_teams, team_tickets
 from api.models import Project, Release, Team, utcnow
+from api.projects_scope import active_projects
 from api.releases import release_time, sort_key
 from services import jira_api as jira
 
@@ -143,7 +144,7 @@ def compute(
     starts = month_starts(months, now, offset)
     window_start, window_end = starts[0], next_month(starts[-1])
 
-    projects = session.exec(select(Project).where(Project.archived.is_(False))).all()
+    projects = active_projects(session, "metrics")
     attribution = Attribution(projects)
     if team:
         projects = [p for p in projects if team in attribution.team_names(p.id)]
@@ -234,7 +235,7 @@ def release_rows(
     """Newest releases in the same calendar window as `compute`, `skip` rows in."""
     starts = month_starts(months, utcnow(), offset)
     window_start, window_end = starts[0], next_month(starts[-1])
-    all_projects = session.exec(select(Project).where(Project.archived.is_(False))).all()
+    all_projects = active_projects(session, "metrics")
     attribution = Attribution(all_projects)
     projects = {
         p.id: p

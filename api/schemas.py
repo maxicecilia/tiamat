@@ -59,7 +59,11 @@ class ProjectBase(SQLModel):
     base_branch: str = Field(default="main", min_length=1)
     head_branch: str = Field(default="release", min_length=1)
     description: str | None = None
+    # Branches, environments and workflow version only matter while show_in_deploys is on.
     deploy_environments: list[str] | None = None
+    show_in_queue: bool = True
+    show_in_deploys: bool = True
+    show_in_metrics: bool = True
 
 
 class ProjectCreate(ProjectBase):
@@ -76,6 +80,9 @@ class ProjectUpdate(SQLModel):
     deploy_environments: list[str] | None = None
     archived: bool | None = None
     starred: bool | None = None
+    show_in_queue: bool | None = None
+    show_in_deploys: bool | None = None
+    show_in_metrics: bool | None = None
     tags: list[str] | None = None
     teams: list[str] | None = None
 

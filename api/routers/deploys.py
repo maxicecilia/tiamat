@@ -4,6 +4,7 @@ from sqlmodel import Session, col, select
 from api import deploys, releases
 from api.db import SessionDep, engine
 from api.models import Deployment, Project, Release, SyncRun
+from api.projects_scope import Surface, active_projects
 from api.releases import sync_releases
 from api.schemas import (
     DeploymentCreate,
@@ -45,11 +46,7 @@ def integration_status():
 
 @router.get("/deploys/overview", response_model=list[DeployOverviewRow])
 def overview(session: SessionDep):
-    projects = session.exec(
-        select(Project)
-        .where(Project.archived.is_(False))
-        .order_by(Project.starred.desc(), Project.name)
-    ).all()
+    projects = active_projects(session, "deploys")
     # Latest deployment per (project, environment) and latest release per project.
     last: dict[tuple[int, str], Deployment] = {}
     for dep in session.exec(select(Deployment).order_by(col(Deployment.created_at).desc())):
@@ -109,6 +106,8 @@ def list_deployments(
 @router.post("/deployments", response_model=DeploymentRead, status_code=201)
 def create_deployment(data: DeploymentCreate, session: SessionDep):
     project = _get_project(session, data.project_id)
+    if not project.show_in_deploys:
+        raise HTTPException(422, f"{project.name} is not shown on Deploys")
     try:
         login = gh.token_login(project.repo) if gh.is_configured() else None
         dep = deploys.create_deployment(
@@ -148,16 +147,20 @@ def project_releases(project_id: int, session: SessionDep, limit: int = 20):
     ).all()
 
 
+# Metrics count releases and the Deploys page shows each project's latest one.
+RELEASE_SURFACES: tuple[Surface, ...] = ("metrics", "deploys")
+
+
 def _run_sync(run_id: int, project_id: int | None, months: int) -> None:
     with Session(engine) as session:
         run = session.get(SyncRun, run_id)
         if run is None:
             return
         try:
-            query = select(Project).where(Project.archived.is_(False))
-            if project_id is not None:
-                query = query.where(Project.id == project_id)
-            sync_releases(session, list(session.exec(query)), months=months, run=run)
+            projects = active_projects(
+                session, *RELEASE_SURFACES, ids=None if project_id is None else [project_id]
+            )
+            sync_releases(session, projects, months=months, run=run)
         except Exception as exc:  # noqa: BLE001 - never leave the run "running"
             session.rollback()
             releases.fail_run(session, run, f"Sync failed to start: {exc}")
@@ -173,6 +176,8 @@ def sync(
     """Start a release sync in the background; poll /releases/sync/latest for the result."""
     if not gh.is_configured():
         raise HTTPException(503, "GITHUB_TOKEN is not set")
+    if project_id is not None and not active_projects(session, *RELEASE_SURFACES, ids=[project_id]):
+        raise HTTPException(404, "Project not found, archived, or not on Deploys or Metrics")
     run, created = releases.start_run(session, months, project_id)
     if created:
         background.add_task(_run_sync, run.id, project_id, months)

@@ -7,6 +7,7 @@ from api import queue
 from api.db import SessionDep
 from api.labels import resolve_tags, resolve_teams
 from api.models import Project, Tag, Team, utcnow
+from api.projects_scope import Surface, shown_on
 from api.schemas import ProjectCreate, ProjectRead, ProjectUpdate
 
 router = APIRouter(prefix="/projects", tags=["projects"])
@@ -29,8 +30,11 @@ def list_projects(
     team: str | None = None,
     tag: str | None = None,
     include_archived: bool = False,
+    surface: Surface | None = None,
 ):
     query = select(Project).order_by(Project.starred.desc(), Project.name)
+    if surface:
+        query = query.where(shown_on(surface))
     if team and team.strip():
         query = query.where(Project.teams.any(Team.name == team.strip().lower()))
     if tag and tag.strip():

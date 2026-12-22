@@ -7,6 +7,7 @@ Project/Tag/WorkflowPreset hold configuration that used to live in `.env` and
 from datetime import UTC, datetime
 from enum import StrEnum
 
+import sqlalchemy as sa
 from sqlalchemy import JSON, Column, UniqueConstraint
 from sqlmodel import Field, Relationship, SQLModel
 
@@ -62,6 +63,11 @@ class Project(SQLModel, table=True):
         default=None, sa_column=Column(JSON(none_as_null=True))
     )
     archived: bool = False
+    # Which dashboard surfaces list the project (see api/projects_scope.py). A metrics-only
+    # repo has just show_in_metrics.
+    show_in_queue: bool = Field(default=True, sa_column_kwargs={"server_default": sa.true()})
+    show_in_deploys: bool = Field(default=True, sa_column_kwargs={"server_default": sa.true()})
+    show_in_metrics: bool = Field(default=True, sa_column_kwargs={"server_default": sa.true()})
     # Favourites: shown first everywhere.
     starred: bool = Field(default=False, index=True)
     created_at: datetime = Field(default_factory=utcnow)
