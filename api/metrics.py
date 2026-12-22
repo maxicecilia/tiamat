@@ -1,4 +1,5 @@
-"""DORA-style metrics computed from stored releases (same definitions as `stats`).
+"""DORA-style metrics computed from stored releases (same definitions as `stats`, except
+that a release counts when it was published, not at its tagged commit's date).
 
 - Deployment frequency: releases per month (a release is a deploy).
 - Lead time for changes: days from the oldest commit since the previous release.
