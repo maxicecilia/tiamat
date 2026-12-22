@@ -1,4 +1,4 @@
-import { useQuery } from '@tanstack/react-query'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   ChevronDown,
   ChevronRight,
@@ -11,7 +11,7 @@ import {
   Search,
   TriangleAlert,
 } from 'lucide-react'
-import { type ReactNode, useEffect, useRef, useState } from 'react'
+import { type ReactNode, useCallback, useEffect, useRef, useState } from 'react'
 import { useSearchParams } from 'react-router-dom'
 import { Avatar, AvatarStack } from '@/components/Avatar'
 import { MergePrDialog } from '@/components/MergePrDialog'
@@ -114,8 +114,13 @@ export default function PrQueuePage() {
       { replace: true },
     )
 
-  const query = useQuery({ queryKey: ['pr-queue'], queryFn: api.prQueue, staleTime: 5 * 60_000 })
-  const { data, refetch } = query
+  const query = useQuery({ queryKey: ['pr-queue'], queryFn: () => api.prQueue(), staleTime: 5 * 60_000 })
+  const { data } = query
+  const qc = useQueryClient()
+  // The server caches the queue briefly; an explicit refresh asks it to rebuild from GitHub.
+  const refresh = useCallback(() => {
+    qc.fetchQuery({ queryKey: ['pr-queue'], queryFn: () => api.prQueue(true), staleTime: 0 }).catch(() => {})
+  }, [qc])
   const now = useNow(30_000)
   const searchRef = useRef<HTMLInputElement>(null)
   useEffect(() => {
@@ -125,12 +130,12 @@ export default function PrQueuePage() {
         e.preventDefault()
         searchRef.current?.focus()
       } else if (e.key === 'r') {
-        refetch()
+        refresh()
       }
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [refetch])
+  }, [refresh])
 
   const all = data ? SECTIONS.flatMap((s) => data[s.id]) : []
   const teams = [...new Set(all.flatMap((p) => p.teams))].sort()
@@ -174,7 +179,7 @@ export default function PrQueuePage() {
         </div>
         <div className="flex items-center gap-3">
           {data && <span className="text-xs text-muted-foreground">fetched {timeAgo(data.fetched_at, now)}</span>}
-          <Button variant="outline" size="sm" onClick={() => refetch()} disabled={query.isFetching} title="Refresh (r)">
+          <Button variant="outline" size="sm" onClick={refresh} disabled={query.isFetching} title="Refresh (r)">
             <RefreshCw className={cn(query.isFetching && 'animate-spin')} />
             Refresh
           </Button>
