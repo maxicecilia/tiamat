@@ -52,8 +52,18 @@ function useBugSync() {
 }
 
 /** Created vs resolved Jira bugs per day for the selected team (or all teams). */
-export function BugsSection({ start, end, jiraConfigured }: { start: string; end: string; jiraConfigured: boolean | undefined }) {
-  const bugs = useQuery({ queryKey: ['bugs', start, end], queryFn: () => api.bugs(start, end) })
+export function BugsSection({
+  start,
+  end,
+  team,
+  jiraConfigured,
+}: {
+  start: string
+  end: string
+  team: string | null
+  jiraConfigured: boolean | undefined
+}) {
+  const bugs = useQuery({ queryKey: ['bugs', start, end, team], queryFn: () => api.bugs(start, end, team) })
   const sync = useBugSync()
   const b = bugs.data
   const s = b?.summary
@@ -74,7 +84,7 @@ export function BugsSection({ start, end, jiraConfigured }: { start: string; end
               Jira data {timeAgo(b.synced_at)}
             </span>
           )}
-          <a href={api.bugsCsvUrl(start, end)} download className={buttonVariants({ variant: 'outline', size: 'sm' })}>
+          <a href={api.bugsCsvUrl(start, end, team)} download className={buttonVariants({ variant: 'outline', size: 'sm' })}>
             <Download /> CSV
           </a>
           <Button
@@ -178,12 +188,17 @@ function BugChart({
   data: BugMetrics | undefined
   field: 'created' | 'resolved' | 'open'
 }) {
-  const teams = data ? Object.keys(data.daily_by_team) : []
+  const byTeam = data ? Object.keys(data.daily_by_team) : []
+  // Filtered to one team (or no teams set up), the API sends only the overall daily series.
+  const single = data && byTeam.length === 0 ? (data.team ?? 'All') : null
+  const teams = single ? [single] : byTeam
   const points: TeamPoint[] = (data?.daily ?? []).map((d, i) => ({
     key: d.date,
     label: dayLabel(d.date),
     longLabel: dayLabel(d.date, true),
-    values: Object.fromEntries(teams.map((t) => [t, data!.daily_by_team[t][i]?.[field] ?? null])),
+    values: single
+      ? { [single]: d[field] }
+      : Object.fromEntries(teams.map((t) => [t, data!.daily_by_team[t][i]?.[field] ?? null])),
   }))
   return (
     <Card>

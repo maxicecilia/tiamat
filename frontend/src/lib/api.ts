@@ -20,6 +20,7 @@ export type QueuePr = {
   head: string
   created_at: string
   head_sha: string
+  /** null when pass-2 details weren't fetched (others' PRs you never took part in). */
   mergeable_state: string | null
   approved_by: string[]
   changes_requested_by: string[]
@@ -32,14 +33,21 @@ export type QueuePr = {
   review_decision: 'approved' | 'changes_requested' | 'review_required' | null
   /** Newest comment/review by a human other than the PR author; null = nobody yet. */
   last_activity: { login: string; at: string; kind: 'comment' | 'review' } | null
+  draft: boolean
+  is_bot: boolean
+  /** Head commit's combined checks; null = no checks or statuses. */
+  ci_state: 'success' | 'failure' | 'pending' | 'error' | null
+  additions: number | null
+  deletions: number | null
+  labels: string[]
+  requested_reviewers: string[]
+  requested_teams: string[]
 }
-export type PrQueue = {
+export const QUEUE_SECTIONS = ['mine_ready', 'mine_action', 'mine_waiting', 'needs_review', 'reviewed', 'others'] as const
+export type QueueSection = (typeof QUEUE_SECTIONS)[number]
+export type PrQueue = Record<QueueSection, QueuePr[]> & {
   fetched_at: string
   me: string
-  pending: QueuePr[]
-  mine_commented: QueuePr[]
-  mine_waiting: QueuePr[]
-  mine_approved: QueuePr[]
   errors: { project_id: number; repo: string; error: string }[]
   truncated: { project_id: number; repo: string }[]
 }
@@ -189,6 +197,9 @@ export type Metrics = {
   months: number
   offset: number
   team: string | null
+  project_id: number | null
+  /** JIRA_URL, for ticket links; null when Jira isn't configured. */
+  jira_url: string | null
   window_start: string
   /** First instant after the window (start of the month after it). */
   window_end: string
@@ -340,6 +351,21 @@ export type CreatedRelease = {
   target: string
 }
 
+export type MetricsFilters = { team?: string | null; project_id?: number | null }
+
+function metricsQuery(months: number, offset: number, { team, project_id }: MetricsFilters) {
+  const q = new URLSearchParams({ months: String(months), offset: String(offset) })
+  if (team) q.set('team', team)
+  if (project_id != null) q.set('project_id', String(project_id))
+  return q
+}
+
+function bugsQuery(start: string, end: string, team: string | null) {
+  const q = new URLSearchParams({ start, end })
+  if (team) q.set('team', team)
+  return q
+}
+
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(`/api${path}`, {
     headers: { 'Content-Type': 'application/json' },
@@ -435,15 +461,20 @@ export const api = {
     request<Deployment>(`/deployments/${id}/refresh`, { method: 'POST' }),
   syncReleases: (months = 6) =>
     request<SyncRun>(`/releases/sync?months=${months}`, { method: 'POST' }),
-  metrics: (months: number, offset = 0) => request<Metrics>(`/metrics?months=${months}&offset=${offset}`),
-  releases: (months: number, offset = 0, team: string | null = null, limit = 50) =>
-    request<ReleaseRow[]>(
-      `/releases?months=${months}&offset=${offset}&limit=${limit}${team ? `&team=${encodeURIComponent(team)}` : ''}`,
-    ),
+  metrics: (months: number, offset = 0, filters: MetricsFilters = {}) =>
+    request<Metrics>(`/metrics?${metricsQuery(months, offset, filters)}`),
+  releases: (months: number, offset = 0, filters: MetricsFilters & { limit?: number; skip?: number } = {}) => {
+    const q = metricsQuery(months, offset, filters)
+    q.set('limit', String(filters.limit ?? 50))
+    if (filters.skip) q.set('skip', String(filters.skip))
+    return request<ReleaseRow[]>(`/releases?${q}`)
+  },
   latestReleaseSync: () => request<SyncRun | null>('/releases/sync/latest'),
   /** Calendar window in UTC days, `YYYY-MM-DD`; the server caps `end` at today. */
-  bugs: (start: string, end: string) => request<BugMetrics>(`/bugs?start=${start}&end=${end}`),
-  bugsCsvUrl: (start: string, end: string) => `/api/bugs/daily.csv?start=${start}&end=${end}`,
+  bugs: (start: string, end: string, team: string | null = null) =>
+    request<BugMetrics>(`/bugs?${bugsQuery(start, end, team)}`),
+  bugsCsvUrl: (start: string, end: string, team: string | null = null) =>
+    `/api/bugs/daily.csv?${bugsQuery(start, end, team)}`,
   syncBugs: (days = 365) => request<SyncRun>(`/bugs/sync?days=${days}`, { method: 'POST' }),
   latestBugSync: () => request<SyncRun | null>('/bugs/sync/latest'),
 }
