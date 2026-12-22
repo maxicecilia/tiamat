@@ -15,9 +15,10 @@ def get_metrics(
     offset: int = Query(
         0, ge=0, le=24, description="Whole months to skip back; 1 = last calendar month"
     ),
+    project_id: int | None = None,
 ):
     return metrics.compute(
-        session, months, normalize(team) if team and team.strip() else None, offset
+        session, months, normalize(team) if team and team.strip() else None, offset, project_id
     )
 
 
@@ -30,6 +31,8 @@ def list_releases(
     offset: int = Query(
         0, ge=0, le=24, description="Whole months to skip back; 1 = last calendar month"
     ),
+    project_id: int | None = None,
+    skip: int = Query(0, ge=0, description="Rows to skip, for paging"),
 ):
     team = normalize(team) if team and team.strip() else None
-    return metrics.release_rows(session, months, team, limit, offset)
+    return metrics.release_rows(session, months, team, limit, offset, project_id, skip)

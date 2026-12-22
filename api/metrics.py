@@ -20,6 +20,7 @@ from sqlmodel import Session, select
 from api.attribution import release_teams, team_tickets
 from api.models import Project, Release, Team, utcnow
 from api.releases import release_time, sort_key
+from services import jira_api as jira
 
 
 def month_starts(months: int, now: datetime, offset: int = 0) -> list[datetime]:
@@ -125,8 +126,15 @@ class Attribution:
         return count
 
 
-def compute(session: Session, months: int = 6, team: str | None = None, offset: int = 0) -> dict:
-    """Metrics for `months` calendar months ending `offset` months ago (0 = up to now)."""
+def compute(
+    session: Session,
+    months: int = 6,
+    team: str | None = None,
+    offset: int = 0,
+    project_id: int | None = None,
+) -> dict:
+    """Metrics for `months` calendar months ending `offset` months ago (0 = up to now),
+    optionally for one team and/or one project."""
     now = utcnow()
     starts = month_starts(months, now, offset)
     window_start, window_end = starts[0], next_month(starts[-1])
@@ -135,6 +143,8 @@ def compute(session: Session, months: int = 6, team: str | None = None, offset: 
     attribution = Attribution(projects)
     if team:
         projects = [p for p in projects if team in attribution.team_names(p.id)]
+    if project_id is not None:
+        projects = [p for p in projects if p.id == project_id]
     ids = {p.id for p in projects}
 
     releases = (
@@ -190,6 +200,7 @@ def compute(session: Session, months: int = 6, team: str | None = None, offset: 
         "months": months,
         "offset": offset,
         "team": team,
+        "project_id": project_id,
         "window_start": window_start,
         "window_end": window_end,
         "elapsed_months": round(span, 2),
@@ -201,18 +212,30 @@ def compute(session: Session, months: int = 6, team: str | None = None, offset: 
         "monthly_by_team": monthly_by_team,
         "teams": by_team,
         "by_project": by_project,
+        "jira_url": jira.base_url(),
     }
 
 
 def release_rows(
-    session: Session, months: int, team: str | None, limit: int, offset: int = 0
+    session: Session,
+    months: int,
+    team: str | None,
+    limit: int,
+    offset: int = 0,
+    project_id: int | None = None,
+    skip: int = 0,
 ) -> list[dict]:
-    """Newest releases in the same calendar window as `compute`."""
+    """Newest releases in the same calendar window as `compute`, `skip` rows in."""
     starts = month_starts(months, utcnow(), offset)
     window_start, window_end = starts[0], next_month(starts[-1])
     all_projects = session.exec(select(Project).where(Project.archived.is_(False))).all()
     attribution = Attribution(all_projects)
-    projects = {p.id: p for p in all_projects if not team or team in attribution.team_names(p.id)}
+    projects = {
+        p.id: p
+        for p in all_projects
+        if (not team or team in attribution.team_names(p.id))
+        and (project_id is None or p.id == project_id)
+    }
     rows = (
         [
             r
@@ -241,5 +264,5 @@ def release_rows(
             # Teams this release counts for (shared projects split by commit tickets).
             "teams": attribution.teams(r),
         }
-        for r in rows[:limit]
+        for r in rows[skip : skip + limit]
     ]
