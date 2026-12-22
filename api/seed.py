@@ -54,10 +54,11 @@ def seed_projects_from_env(session: Session) -> int:
     v2 = set(_env_list("REPOSITORIES_v2"))
     frontend = set(_env_list("FE_REPOSITORIES"))
     existing = set(session.exec(select(Project.repo)).all())
+    metrics_only = set(_env_list("METRICS_ONLY_REPOSITORIES"))
 
     added = 0
     for repo, teams in env_teams().items():
-        if repo in existing or "/" not in repo:
+        if repo in existing or repo in metrics_only or "/" not in repo:
             continue
         project = Project(
             repo=repo,
@@ -70,6 +71,47 @@ def seed_projects_from_env(session: Session) -> int:
             project.tags.append(_get_or_create_tag(session, "frontend"))
         session.add(project)
         added += 1
+    return added
+
+
+def seed_metrics_only_projects(session: Session) -> int:
+    """Create the `METRICS_ONLY_REPOSITORIES` projects: on Metrics only, with their `.env`
+    teams. Each repo is seeded once, so one added to the list later is still picked up
+    while one deleted or edited in the dashboard is left alone."""
+    kind = "seed-metrics-only"
+    seen = {
+        repo
+        for run in session.exec(select(SyncRun).where(SyncRun.kind == kind))
+        for repo in (run.details or {}).get("repos", [])
+    }
+    new = [r for r in _env_list("METRICS_ONLY_REPOSITORIES") if "/" in r and r not in seen]
+    if not new:
+        return 0
+    existing = {r.lower() for r in session.exec(select(Project.repo))}
+    teams = env_teams()
+    added = 0
+    for repo in new:
+        if repo.lower() in existing:
+            continue
+        project = Project(
+            repo=repo,
+            name=repo.split("/", 1)[1],
+            show_in_queue=False,
+            show_in_deploys=False,
+            show_in_metrics=True,
+        )
+        session.add(project)  # before resolving, so autoflush can persist it with its teams
+        project.teams = resolve_teams(session, teams.get(repo, []))
+        added += 1
+    session.add(
+        SyncRun(
+            kind=kind,
+            status="success",
+            finished_at=utcnow(),
+            details={"repos": new, "added": added},
+        )
+    )
+    session.commit()
     return added
 
 
@@ -161,6 +203,7 @@ def seed(session: Session) -> dict[str, int]:
     }
     result["team_memberships"] = _once(session, "seed-teams", backfill_teams_from_env) or 0
     result["jira_projects"] = _once(session, "seed-jira", seed_jira_projects) or 0
+    result["metrics_only"] = seed_metrics_only_projects(session)
     return result
 
 
