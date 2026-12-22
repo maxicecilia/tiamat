@@ -578,3 +578,22 @@ def test_compare_range_found_on_retry(client, fake_gh):
     with Session(engine) as s:
         r = s.exec(select(Release).where(Release.tag == "8.1.0")).one()
         assert (r.lead_time_hours, r.commit_tickets) == (24.0, ["S3-9"])
+
+
+def test_freshness_comes_from_the_last_finished_full_sync(client, fake_gh):
+    fake_gh.releases = {"acme/api": [_rel("9.0.0", "2026-11-10T10:00:00Z")]}
+    full = _sync(client)
+    assert client.get("/api/releases/sync/last-full").json()["id"] == full["id"]
+
+    api_id = _project(client, "acme/api")["id"]
+    assert client.post(f"/api/releases/sync?project_id={api_id}").status_code == 202
+    one = client.get("/api/releases/sync/latest").json()
+    assert one["details"]["project_id"] == api_id
+    fake_gh.releases = {"acme/api": gh.GitHubError("Bad credentials", 401)}
+    fake_gh.releases["acme/web"] = gh.GitHubError("Bad credentials", 401)
+    fake_gh.releases["acme/worker"] = gh.GitHubError("Bad credentials", 401)
+    fake_gh.releases["acme/beta-svc"] = gh.GitHubError("Bad credentials", 401)
+    failed = _sync(client)
+    assert failed["status"] == "error"
+    assert client.get("/api/releases/sync/latest").json()["id"] == failed["id"]
+    assert client.get("/api/releases/sync/last-full").json()["id"] == full["id"]

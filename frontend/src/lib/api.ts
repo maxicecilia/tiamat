@@ -147,6 +147,8 @@ export type SyncRun = {
   finished_at: string | null
   details: {
     months?: number
+    /** Set when only one project was synced. */
+    project_id?: number | null
     projects?: number
     added?: number
     lead_times?: number
@@ -472,6 +474,7 @@ export const api = {
     return request<ReleaseRow[]>(`/releases?${q}`)
   },
   latestReleaseSync: () => request<SyncRun | null>('/releases/sync/latest'),
+  lastFullReleaseSync: () => request<SyncRun | null>('/releases/sync/last-full'),
   /** Calendar window in UTC days, `YYYY-MM-DD`; the server caps `end` at today. */
   bugs: (start: string, end: string, team: string | null = null) =>
     request<BugMetrics>(`/bugs?${bugsQuery(start, end, team)}`),

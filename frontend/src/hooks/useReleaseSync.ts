@@ -28,6 +28,7 @@ export function useReleaseSync() {
     queryFn: api.latestReleaseSync,
     refetchInterval: (q) => (q.state.data?.status === 'running' ? 2000 : false),
   })
+  const synced = useQuery({ queryKey: ['release-sync-full'], queryFn: api.lastFullReleaseSync })
   // Whichever run this tab last saw running (started here, in another tab, or before a
   // reload) is reported, and the data refreshed, when it finishes.
   const runningId = useRef<number | null>(null)
@@ -41,6 +42,7 @@ export function useReleaseSync() {
       runningId.current = null
       qc.invalidateQueries({ queryKey: ['deploys'] })
       qc.invalidateQueries({ queryKey: ['metrics'] })
+      qc.invalidateQueries({ queryKey: ['release-sync-full'] })
       report(run)
     }
   }, [latest.data, qc])
@@ -57,6 +59,8 @@ export function useReleaseSync() {
 
   return {
     latest: latest.data,
+    /** The newest finished sync of every project: what the release data is as fresh as. */
+    synced: synced.data,
     running: latest.data?.status === 'running' || start.isPending,
     start: (months = 6) => start.mutate(months),
   }
