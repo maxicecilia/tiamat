@@ -139,17 +139,48 @@ def test_list_releases_since_stops_at_cutoff(calls):
 
 
 def test_release_range(calls):
-    _, queue = calls
+    log, queue = calls
     commits = [
         {"commit": {"author": {"date": "2026-11-01T09:00:00Z"}, "message": "S3-1 first"}},
         {"commit": {"author": {"date": "2026-11-02T09:00:00Z"}, "message": "ML-2 second"}},
     ]
-    queue.append(Resp(200, {"commits": commits}))
-    oldest, messages = gh.release_range("acme/api", "1.0", "1.1")
+    queue.append(Resp(200, {"total_commits": 2, "commits": commits}))
+    oldest, messages, truncated = gh.release_range("acme/api", "1.0", "1.1")
     assert oldest.day == 1
     assert messages == ["S3-1 first", "ML-2 second"]
+    assert truncated is False
+    assert log[0][3] == {"per_page": 100, "page": 1}
     queue.append(Resp(404, {"message": "Not Found"}))
-    assert gh.release_range("acme/api", "gone", "1.1") == (None, [])
+    with pytest.raises(gh.GitHubError) as exc:
+        gh.release_range("acme/api", "gone", "1.1")
+    assert exc.value.status == 404
+
+
+def _commits(start, n):
+    return [
+        {"commit": {"author": {"date": "2026-11-01T09:00:00Z"}, "message": f"S3-{i}"}}
+        for i in range(start, start + n)
+    ]
+
+
+def test_release_range_reads_every_page(calls):
+    log, queue = calls
+    queue.append(Resp(200, {"total_commits": 230, "commits": _commits(0, 100)}))
+    queue.append(Resp(200, {"total_commits": 230, "commits": _commits(100, 100)}))
+    queue.append(Resp(200, {"total_commits": 230, "commits": _commits(200, 30)}))
+    _, messages, truncated = gh.release_range("acme/api", "1.0", "2.0")
+    assert len(messages) == 230 and messages[-1] == "S3-229"
+    assert truncated is False
+    assert [params["page"] for *_, params in log] == [1, 2, 3]
+
+
+def test_release_range_stops_at_max_pages(calls, monkeypatch):
+    _, queue = calls
+    monkeypatch.setattr(gh, "MAX_COMPARE_PAGES", 2)
+    queue += [Resp(200, {"total_commits": 500, "commits": _commits(i * 100, 100)}) for i in (0, 1)]
+    _, messages, truncated = gh.release_range("acme/api", "1.0", "2.0")
+    assert len(messages) == 200
+    assert truncated is True
 
 
 def test_create_pull_request_falls_back_to_existing(calls):

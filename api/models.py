@@ -149,6 +149,9 @@ class Release(SQLModel, table=True):
     )
     # When lead time was last computed (None = not yet).
     enriched_at: datetime | None = None
+    # Compares that found no range (tag deleted, or not yet visible to GitHub); given up
+    # after a few, see api/releases.py.
+    enrich_attempts: int = 0
 
 
 class SyncRun(SQLModel, table=True):
