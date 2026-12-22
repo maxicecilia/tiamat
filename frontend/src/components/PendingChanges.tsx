@@ -222,7 +222,10 @@ function OpenPrActions({ project, pr }: { project: Project; pr: OpenPr }) {
     onSuccess: () => toast.success(`Merged PR #${pr.number}`, { description: project.repo }),
     onError: (e) => toast.error(`Could not merge PR #${pr.number}`, { description: e.message }),
     // Either way the pending commits and the PR's state changed (or need a fresh look).
-    onSettled: () => qc.invalidateQueries({ queryKey: ['pending', project.id] }),
+    onSettled: () => {
+      qc.invalidateQueries({ queryKey: ['pending', project.id] })
+      qc.invalidateQueries({ queryKey: ['pr-queue'] })
+    },
   })
 
   const link = (

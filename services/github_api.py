@@ -444,7 +444,12 @@ _OPEN_PULLS_FIELDS = """
       pageInfo { hasNextPage endCursor }
       nodes {
         id number title url isDraft createdAt baseRefName headRefName headRefOid
-        reviewDecision author { login __typename }
+        additions deletions reviewDecision author { login __typename }
+        labels(first: 10) { nodes { name } }
+        reviewRequests(first: 10) {
+          nodes { requestedReviewer { __typename ... on User { login } ... on Team { slug } } }
+        }
+        commits(last: 1) { nodes { commit { statusCheckRollup { state } } } }
         comments(last: 20) { nodes { createdAt author { login __typename } } }
         reviews(last: 20) { nodes { submittedAt author { login __typename } } }
       }
@@ -477,6 +482,27 @@ def _participants(pr: dict) -> list[str]:
         for item in ((pr.get(conn) or {}).get("nodes")) or []
     }
     return sorted(login for login in logins if login)
+
+
+def _review_requests(pr: dict) -> dict:
+    """Requested reviewers of `pr`: user logins and team slugs."""
+    users, teams = [], []
+    for item in ((pr.get("reviewRequests") or {}).get("nodes")) or []:
+        reviewer = (item or {}).get("requestedReviewer") or {}
+        if reviewer.get("__typename") == "Team" and reviewer.get("slug"):
+            teams.append(reviewer["slug"])
+        elif reviewer.get("login"):
+            users.append(reviewer["login"])
+    return {"requested_reviewers": users, "requested_teams": teams}
+
+
+def _ci_state(pr: dict) -> str | None:
+    """Combined checks and statuses of the head commit: success, failure, pending, error,
+    or None when it has none. EXPECTED (a required status not reported yet) is pending."""
+    nodes = [n for n in ((pr.get("commits") or {}).get("nodes")) or [] if n]
+    rollup = ((nodes[-1].get("commit") or {}).get("statusCheckRollup") or {}) if nodes else {}
+    state = (rollup.get("state") or "").lower()
+    return "pending" if state == "expected" else state or None
 
 
 def list_open_pulls(repos: list[str], cursors: dict[str, str] | None = None) -> dict:
@@ -534,6 +560,15 @@ def list_open_pulls(repos: list[str], cursors: dict[str, str] | None = None) -> 
                     "author": _author(n.get("author")),
                     "last_activity": _last_activity(n),
                     "participants": _participants(n),
+                    "additions": n.get("additions"),
+                    "deletions": n.get("deletions"),
+                    "labels": [
+                        label["name"]
+                        for label in ((n.get("labels") or {}).get("nodes")) or []
+                        if label and label.get("name")
+                    ],
+                    **_review_requests(n),
+                    "ci_state": _ci_state(n),
                 }
                 for n in nodes
             ],

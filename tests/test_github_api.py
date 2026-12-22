@@ -329,7 +329,22 @@ def test_list_open_pulls_normalizes_repos(gql):
                             "totalCount": 51,
                             "pageInfo": {"hasNextPage": True, "endCursor": "c1"},
                             "nodes": [
-                                _pr_node(1),
+                                _pr_node(
+                                    1,
+                                    additions=10,
+                                    deletions=2,
+                                    labels={"nodes": [{"name": "bug"}, None]},
+                                    reviewRequests={
+                                        "nodes": [
+                                            {"requestedReviewer": {"__typename": "User", "login": "me"}},
+                                            {"requestedReviewer": {"__typename": "Team", "slug": "core"}},
+                                            {"requestedReviewer": None},
+                                        ]
+                                    },
+                                    commits={
+                                        "nodes": [{"commit": {"statusCheckRollup": {"state": "FAILURE"}}}]
+                                    },
+                                ),
                                 _pr_node(2, author=None, reviewDecision=None),
                             ],
                         },
@@ -366,6 +381,25 @@ def test_list_open_pulls_normalizes_repos(gql):
     assert ghost["review_decision"] is None
     assert out["repos"]["acme/gone"] == {"error": "Could not resolve to a Repository"}
     assert first["last_activity"] is None
+    assert (first["additions"], first["deletions"], first["labels"]) == (10, 2, ["bug"])
+    assert first["requested_reviewers"] == ["me"] and first["requested_teams"] == ["core"]
+    assert first["ci_state"] == "failure"
+    assert ghost["ci_state"] is None and ghost["labels"] == [] and ghost["requested_reviewers"] == []
+
+
+@pytest.mark.parametrize(
+    "commits, state",
+    [
+        ({"nodes": [{"commit": {"statusCheckRollup": {"state": "SUCCESS"}}}]}, "success"),
+        ({"nodes": [{"commit": {"statusCheckRollup": {"state": "EXPECTED"}}}]}, "pending"),
+        ({"nodes": [{"commit": {"statusCheckRollup": {"state": "ERROR"}}}]}, "error"),
+        ({"nodes": [{"commit": {"statusCheckRollup": None}}]}, None),
+        ({"nodes": []}, None),
+        (None, None),
+    ],
+)
+def test_ci_state(commits, state):
+    assert gh._ci_state({"commits": commits}) == state
 
 
 def test_list_open_pulls_sends_cursors_and_reports_unreadable_prs(gql):
