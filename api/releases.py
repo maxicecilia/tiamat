@@ -35,13 +35,14 @@ def _aware(dt: datetime | None) -> datetime | None:
 
 
 def release_time(release: Release) -> datetime:
-    """The timestamp metrics use (matches `stats`: GitHub's created_at)."""
-    return _aware(release.created_at or release.published_at)
+    """When the release went out: GitHub's published_at. Its `created_at` is the tagged
+    commit's date, which can be days earlier (`stats` still uses it)."""
+    return _aware(release.published_at or release.created_at)
 
 
 def sort_key(release: Release):
     """Deterministic chronological order, even for tags created in the same second."""
-    return (release_time(release), _aware(release.published_at), release.id or 0)
+    return (release_time(release), _aware(release.created_at), release.id or 0)
 
 
 def _reset(release: Release) -> None:
@@ -85,6 +86,10 @@ def _upsert(session: Session, project_id: int, releases: list[dict]) -> int:
         body = data.get("body") or ""
         release.name = data.get("name") or tag
         release.url = data.get("html_url")
+        if release.lead_time_hours is not None and _aware(release.published_at) != published:
+            # Lead time runs to the release time, so it moves with it.
+            shift = (published - _aware(release.published_at)).total_seconds() / 3600
+            release.lead_time_hours = round(release.lead_time_hours + shift, 2)
         release.published_at = published
         new_created = created or published
         if release.created_at is not None and _aware(release.created_at) != new_created:

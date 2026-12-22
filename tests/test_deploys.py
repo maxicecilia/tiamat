@@ -3,7 +3,7 @@ from datetime import UTC, datetime, timedelta
 import pytest
 from sqlmodel import Session, select
 
-from api import deploys
+from api import deploys, releases
 from api.db import engine
 from api.models import Deployment, Release
 from services import github_api as gh
@@ -498,3 +498,28 @@ def test_unlocking_a_preset_allows_other_branches(client, fake_gh):
         assert fake_gh.dispatches[0][2] == "hotfix"
     finally:
         client.patch(f"/api/workflow-presets/{prod_v1['id']}", json={"lock_branch": True})
+
+
+def test_releases_are_timed_by_published_at(client, fake_gh):
+    # GitHub's created_at is the tagged commit's date; the release went out two days later.
+    fake_gh.releases = {
+        "acme/api": [
+            _rel("6.1.0", "2026-11-08T10:00:00Z", published_at="2026-11-10T10:00:00Z"),
+            _rel("6.0.0", "2026-11-01T10:00:00Z"),
+        ]
+    }
+    fake_gh.commit_dates = {("acme/api", "6.1.0"): datetime(2026, 11, 7, 10, tzinfo=UTC)}
+    _sync(client)
+    with Session(engine) as s:
+        r = s.exec(select(Release).where(Release.tag == "6.1.0")).one()
+        assert releases.release_time(r) == datetime(2026, 11, 10, 10, tzinfo=UTC)
+        assert r.lead_time_hours == 72.0
+
+    # Re-published a day later: lead time follows without another compare.
+    fake_gh.compares.clear()
+    fake_gh.releases["acme/api"][0]["published_at"] = "2026-11-11T10:00:00Z"
+    _sync(client)
+    assert fake_gh.compares == []
+    with Session(engine) as s:
+        r = s.exec(select(Release).where(Release.tag == "6.1.0")).one()
+        assert r.lead_time_hours == 96.0
