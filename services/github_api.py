@@ -588,9 +588,9 @@ query($ids: [ID!]!) {
     ... on PullRequest {
       id
       mergeStateStatus
-      reviews(last: 100) { totalCount nodes { state submittedAt author { login } } }
+      reviews(last: 100) { totalCount nodes { state submittedAt author { login __typename } } }
       reviewThreads(last: 100) { totalCount nodes { isResolved } }
-      comments(last: 50) { totalCount nodes { createdAt author { login } } }
+      comments(last: 50) { totalCount nodes { createdAt author { login __typename } } }
       commits(last: 1) { nodes { commit { committedDate } } }
     }
   }
@@ -613,9 +613,13 @@ def pull_details(ids: list[str], repo: str) -> dict[str, dict]:
         review_nodes = [r for r in reviews.get("nodes") or [] if r]
         thread_nodes = [t for t in threads.get("nodes") or [] if t]
         comment_nodes = [c for c in comments.get("nodes") or [] if c]
+        # Bots (CI reports, AI reviewers) aren't feedback you need to act on.
+        human_comments = [
+            c for c in comment_nodes if (c.get("author") or {}).get("__typename") != "Bot"
+        ]
         latest_feedback_by: dict[str, str] = {}
         for item, when in [(r, "submittedAt") for r in review_nodes] + [
-            (c, "createdAt") for c in comment_nodes
+            (c, "createdAt") for c in human_comments
         ]:
             login, at = (item.get("author") or {}).get("login"), item.get(when)
             if login and at and at > latest_feedback_by.get(login, ""):
@@ -629,7 +633,7 @@ def pull_details(ids: list[str], repo: str) -> dict[str, dict]:
                 for r in review_nodes
             ],
             "unresolved_threads": sum(1 for t in thread_nodes if not t.get("isResolved")),
-            "issue_comment_authors": [(c.get("author") or {}).get("login") for c in comment_nodes],
+            "issue_comment_authors": [(c.get("author") or {}).get("login") for c in human_comments],
             "latest_feedback_by": latest_feedback_by,
             # Committer date, so a rebase or amend counts as new commits.
             "last_commit_at": (commit_nodes[-1].get("commit") or {}).get("committedDate")
