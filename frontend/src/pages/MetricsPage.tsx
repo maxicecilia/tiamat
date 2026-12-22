@@ -93,13 +93,13 @@ function seriesPoints(m: Metrics, overall: string, key: keyof MonthlyMetric): Te
 }
 
 function downloadCsv(rows: ReleaseRow[]) {
-  const header = ['released_at', 'project', 'tag', 'name', 'url', 'teams', 'lead_time_days', 'failed', 'tickets']
+  const header = ['released_at', 'project', 'tag', 'name', 'url', 'teams', 'lead_time_days', 'failed', 'prerelease', 'tickets']
   const cell = (v: unknown) => {
     const s = v == null ? '' : String(v)
     return /[",\n]/.test(s) ? `"${s.replaceAll('"', '""')}"` : s
   }
   const lines = rows.map((r) =>
-    [r.released_at, r.project_name, r.tag, r.name, r.url, r.teams.join(' '), r.lead_time_days, r.is_failed, r.tickets.join(' ')]
+    [r.released_at, r.project_name, r.tag, r.name, r.url, r.teams.join(' '), r.lead_time_days, r.is_failed, r.prerelease, r.tickets.join(' ')]
       .map(cell)
       .join(','),
   )
@@ -534,7 +534,11 @@ function ReleaseList({
                   </TableCell>
                   <TableCell className="text-right text-xs tabular-nums">{orDash(r.lead_time_days, fmt.days)}</TableCell>
                   <TableCell>
-                    {r.is_failed ? (
+                    {r.prerelease ? (
+                      <span className="text-xs text-muted-foreground" title="Prereleases are not counted as deploys">
+                        Prerelease
+                      </span>
+                    ) : r.is_failed ? (
                       <span className="inline-flex items-center gap-1 text-xs" style={{ color: 'var(--viz-critical)' }}>
                         <CircleX className="size-3.5" aria-hidden /> Failure marker
                       </span>

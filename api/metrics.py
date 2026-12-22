@@ -6,6 +6,9 @@
   ([hotfix], [rollback], [revert], ...).
 - Tickets: unique [ABC-123] references in release notes.
 
+GitHub prereleases are not deploys: they count for none of these, and the release list
+shows them marked.
+
 A project with one team counts toward it. A project shared by several teams splits
 its releases by the Jira keys in their commits (see api/attribution.py): a release
 with S3 and ML tickets counts for both teams, and in each only that team's tickets.
@@ -150,7 +153,9 @@ def compute(
     releases = (
         [
             r
-            for r in session.exec(select(Release).where(Release.project_id.in_(ids))).all()
+            for r in session.exec(
+                select(Release).where(Release.project_id.in_(ids), Release.prerelease.is_(False))
+            ).all()
             if window_start <= release_time(r) < window_end
         ]
         if ids
@@ -260,6 +265,7 @@ def release_rows(
             if r.lead_time_hours is not None
             else None,
             "is_failed": r.is_failed,
+            "prerelease": r.prerelease,
             "tickets": r.tickets,
             # Teams this release counts for (shared projects split by commit tickets).
             "teams": attribution.teams(r),

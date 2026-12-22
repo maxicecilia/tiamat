@@ -44,10 +44,31 @@ def sort_key(release: Release):
     return (release_time(release), _aware(release.published_at), release.id or 0)
 
 
+def _reset(release: Release) -> None:
+    release.enriched_at = None
+    release.lead_time_hours = None
+    release.commit_tickets = None
+
+
+def _next_deploys(releases) -> dict[str, Release]:
+    """tag -> the next newer non-prerelease release, whose range starts at that tag."""
+    nxt: dict[str, Release] = {}
+    following = None
+    for release in sorted(releases, key=sort_key, reverse=True):
+        if following is not None:
+            nxt[release.tag] = following
+        if not release.prerelease:
+            following = release
+    return nxt
+
+
 def _upsert(session: Session, project_id: int, releases: list[dict]) -> int:
     existing = {
         r.tag: r for r in session.exec(select(Release).where(Release.project_id == project_id))
     }
+    before = {tag: r.tag for tag, r in _next_deploys(existing.values()).items()}
+    # Tags whose place in the deploy chain changed: the deploy after them is re-paired.
+    moved: set[str] = set()
     added = 0
     for data in releases:
         tag = data.get("tag_name")
@@ -59,6 +80,7 @@ def _upsert(session: Session, project_id: int, releases: list[dict]) -> int:
         if release is None:
             release = Release(project_id=project_id, tag=tag, published_at=published)
             existing[tag] = release
+            moved.add(tag)
             added += 1
         body = data.get("body") or ""
         release.name = data.get("name") or tag
@@ -67,13 +89,21 @@ def _upsert(session: Session, project_id: int, releases: list[dict]) -> int:
         new_created = created or published
         if release.created_at is not None and _aware(release.created_at) != new_created:
             # Re-created tag: its lead time (and pairing) must be recomputed.
-            release.enriched_at = None
-            release.lead_time_hours = None
-            release.commit_tickets = None
+            _reset(release)
         release.created_at = new_created
+        prerelease = bool(data.get("prerelease"))
+        if release.prerelease != prerelease:
+            release.prerelease = prerelease
+            _reset(release)
+            moved.add(tag)
         release.tickets = GitHubService.extract_tickets(body)
         release.is_failed = GitHubService.is_failed_deployment(body)
         session.add(release)
+    after = _next_deploys(existing.values())
+    for tag in moved:
+        for neighbour in (existing.get(before.get(tag, "")), after.get(tag)):
+            if neighbour is not None:
+                _reset(neighbour)
     return added
 
 
@@ -88,11 +118,14 @@ def _lead_time_jobs(
     session: Session, synced: list[tuple[int, str]]
 ) -> list[tuple[int, str, str, str]]:
     """(release_id, repo, previous_tag, tag) for releases not enriched yet: no lead time
-    or no commit tickets (releases stored before commit tickets existed)."""
+    or no commit tickets (releases stored before commit tickets existed). Prereleases are
+    skipped, so a release's range starts at the previous release, not a prerelease."""
     jobs = []
     for project_id, repo in synced:
         releases = sorted(
-            session.exec(select(Release).where(Release.project_id == project_id)),
+            session.exec(
+                select(Release).where(Release.project_id == project_id, Release.prerelease.is_(False))
+            ),
             key=sort_key,
         )
         for previous, current in pairwise(releases):

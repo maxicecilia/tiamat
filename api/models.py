@@ -133,6 +133,9 @@ class Release(SQLModel, table=True):
     # GitHub's release `created_at`; `stats` buckets and measures lead time from it,
     # so metrics use it too (falling back to published_at).
     created_at: datetime | None = Field(default=None, index=True)
+    # GitHub prereleases are listed but are not deploys: metrics and lead-time pairing
+    # skip them.
+    prerelease: bool = False
     # Hours from the oldest commit since the previous release to this release.
     lead_time_hours: float | None = None
     # Derived from release notes with the same rules as `stats` (see GitHubService).
