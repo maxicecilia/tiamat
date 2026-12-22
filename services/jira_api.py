@@ -57,6 +57,11 @@ def not_fixed_resolutions() -> set[str]:
     return {r.strip().lower() for r in raw.split(",") if r.strip()}
 
 
+def base_url() -> str | None:
+    """JIRA_URL without credentials, for links in the UI."""
+    return _config()[0] or None
+
+
 def browse_url(key: str) -> str:
     return f"{_config()[0]}/browse/{key}"
 

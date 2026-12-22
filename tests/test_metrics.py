@@ -195,3 +195,39 @@ def test_release_rows_follow_the_metrics_window(client, releases):
     rows = client.get("/api/releases", params={"months": 1, "offset": 1}).json()
     assert [r["tag"] for r in rows] == ["w1"]
     assert rows[0]["teams"] == ["beta", "fnd"]
+
+
+def test_project_filter(client, releases):
+    m = client.get("/api/metrics", params={"project_id": releases["acme/api"]}).json()
+    assert m["project_id"] == releases["acme/api"]
+    assert m["projects"] == 1
+    assert m["summary"]["deploys"] == 2
+    assert [p["name"] for p in m["by_project"]] == ["api"]
+    assert [t["team"] for t in m["teams"]] == ["fnd"]
+    assert sum(r["deploys"] for r in m["monthly_by_team"]["fnd"]) == 2
+
+    both = client.get(
+        "/api/metrics", params={"project_id": releases["acme/web"], "team": "fnd"}
+    ).json()
+    assert both["summary"]["deploys"] == 1
+
+    rows = client.get("/api/releases", params={"project_id": releases["acme/api"]}).json()
+    assert [r["tag"] for r in rows] == ["a2", "a1"]
+
+
+def test_release_rows_page_with_skip(client, releases):
+    first = client.get("/api/releases", params={"limit": 2}).json()
+    rest = client.get("/api/releases", params={"limit": 2, "skip": 2}).json()
+    assert [r["tag"] for r in first + rest] == ["a2", "a1", "w1", "k1"]
+    assert client.get("/api/releases", params={"skip": 4}).json() == []
+
+
+def test_jira_url_is_exposed_without_credentials(client, monkeypatch):
+    monkeypatch.setenv("JIRA_URL", "https://acme.atlassian.net/")
+    monkeypatch.setenv("JIRA_USER", "bot@acme.test")
+    monkeypatch.setenv("JIRA_TOKEN", "secret-token")
+    res = client.get("/api/metrics")
+    assert res.json()["jira_url"] == "https://acme.atlassian.net"
+    assert "secret-token" not in res.text and "bot@acme.test" not in res.text
+    monkeypatch.delenv("JIRA_URL")
+    assert client.get("/api/metrics").json()["jira_url"] is None
