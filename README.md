@@ -165,6 +165,9 @@ cd frontend && npm install && npm run dev  # UI on :5173, sends /api to :8000
 | `TIAMAT_POLL_SECONDS` | `10` | How often running deploys are checked on GitHub |
 | `TIAMAT_ALLOWED_HOSTS` | `localhost,127.0.0.1,testserver` | Host names the API answers to. The API has no login, so keep this local. |
 | `TIAMAT_DISABLE_POLLER` | unset | Set to `1` to turn off the background run poller (tests do this) |
+| `JIRA_URL`, `JIRA_USER`, `JIRA_TOKEN` | unset | Jira Cloud site, account email and classic API token, for the bug metrics |
+| `JIRA_BUG_TYPES` | `Bug` | Comma-separated Jira issue types counted as bugs |
+| `JIRA_NOT_FIXED_RESOLUTIONS` | `Won't Do,Duplicate,Cannot Reproduce` | Resolutions that close a bug without fixing it (discarded, not resolved) |
 
 ### Schema changes
 ```bash
