@@ -449,7 +449,7 @@ export const api = {
       `/projects/${projectId}/pulls/${number}/merge`,
       json('POST', { sha, method }),
     ),
-  prQueue: () => request<PrQueue>('/pr-queue'),
+  prQueue: (refresh = false) => request<PrQueue>(`/pr-queue${refresh ? '?refresh=1' : ''}`),
   deployOverview: () => request<DeployOverviewRow[]>('/deploys/overview'),
   deployments: (limit = 50, filters: { project_id?: number | null; environment?: string | null } = {}) => {
     const q = new URLSearchParams({ limit: String(limit) })

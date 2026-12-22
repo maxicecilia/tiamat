@@ -39,3 +39,10 @@ def no_network(monkeypatch):
 
     for name in ("request", "get", "post", "put", "patch", "delete"):
         monkeypatch.setattr(requests, name, blocked)
+
+
+@pytest.fixture(autouse=True)
+def fresh_pr_queue_cache():
+    from api import queue
+
+    queue.invalidate_cache()

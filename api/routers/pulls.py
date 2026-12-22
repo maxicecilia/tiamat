@@ -77,12 +77,13 @@ def create_pull_requests(data: CreatePullsRequest, session: SessionDep):
 
 
 @router.get("/pr-queue")
-def pr_queue(session: SessionDep):
+def pr_queue(session: SessionDep, refresh: bool = False):
     """Open PRs across active projects: mine (ready, needing action, waiting), others' that
-    need my review, ones I reviewed, and the rest."""
+    need my review, ones I reviewed, and the rest. Cached for a short while; `refresh=1`
+    rebuilds it from GitHub."""
     _require_github()
     try:
-        return queue.build_queue(_projects(session, None))
+        return queue.cached_queue(_projects(session, None), refresh)
     except gh.GitHubUncertain as exc:
         raise HTTPException(504, f"GitHub: {exc}") from None
     except gh.GitHubError as exc:
@@ -112,13 +113,15 @@ def merge_pull_request(project_id: int, number: int, data: MergeRequest, session
     """Merge an approved PR with the chosen method; release-flow PRs only take a merge commit."""
     project = _project(session, project_id)
     try:
-        return pulls.merge(
+        result = pulls.merge(
             project.repo,
             number,
             data.sha.strip(),
             data.method,
             (project.base_branch, project.head_branch),
         )
+        queue.drop_pull(project.repo, number)
+        return result
     except pulls.MergeError as exc:
         raise HTTPException(exc.status_code, str(exc)) from None
     except gh.GitHubUncertain as exc:
