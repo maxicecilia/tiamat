@@ -5,7 +5,7 @@ For each release this stores what `stats` computes on the fly:
 - lead time: from the oldest commit since the previous release to the release, and
 - the Jira keys in those commits' messages (splits shared projects between teams).
 
-Both come from one GitHub compare call per release, so they are computed once and
+Both come from one GitHub compare per release (paged), so they are computed once and
 kept (`enriched_at`, `commit_tickets`).
 """
 
@@ -28,6 +28,9 @@ log = logging.getLogger("tiamat.releases")
 _sync_lock = threading.Lock()
 # A "running" sync older than this was interrupted (e.g. the app restarted).
 STALE_SYNC = timedelta(minutes=30)
+# Syncs that may find no compare range (404) for a release before it is stored without
+# lead time; a tag GitHub has not indexed yet usually shows up on the next one.
+MAX_ENRICH_ATTEMPTS = 3
 
 
 def _aware(dt: datetime | None) -> datetime | None:
@@ -49,6 +52,7 @@ def _reset(release: Release) -> None:
     release.enriched_at = None
     release.lead_time_hours = None
     release.commit_tickets = None
+    release.enrich_attempts = 0
 
 
 def _next_deploys(releases) -> dict[str, Release]:
@@ -145,10 +149,10 @@ def _lead_time_jobs(
 def _compute_lead_time(job):
     release_id, repo, previous_tag, tag = job
     try:
-        oldest, messages = gh.release_range(repo, previous_tag, tag)
-        return release_id, oldest, jira_keys(messages), None
+        oldest, messages, truncated = gh.release_range(repo, previous_tag, tag)
+        return release_id, oldest, jira_keys(messages), truncated, None
     except Exception as exc:  # noqa: BLE001
-        return release_id, None, None, str(exc)
+        return release_id, None, None, False, exc
 
 
 _start_lock = threading.Lock()
@@ -229,20 +233,29 @@ def _sync(session: Session, targets: list[tuple[int, str]], since: datetime) -> 
         if jobs
         else {}
     )
-    enriched, lead_errors, first_error = 0, 0, None
-    for n, (release_id, oldest, keys, error) in enumerate(results, 1):
+    enriched, lead_errors, first_error, missing, truncated_ranges = 0, 0, None, 0, 0
+    for n, (release_id, oldest, keys, truncated, error) in enumerate(results, 1):
         release = rows.get(release_id)
         if release is None:
             continue  # deleted during the sync
-        if error:
+        if isinstance(error, gh.GitHubError) and error.status == 404:
+            missing += 1
+            release.enrich_attempts += 1
+            if release.enrich_attempts < MAX_ENRICH_ATTEMPTS:
+                session.add(release)
+                continue
+            log.info("No compare range for %s after %s tries", release.tag, release.enrich_attempts)
+            oldest, keys = None, []
+        elif error:
             # Leave enriched_at empty so the next sync retries.
             lead_errors += 1
-            first_error = first_error or error
+            first_error = first_error or str(error)
             continue
         if oldest is not None:
             release.lead_time_hours = round(
                 (release_time(release) - _aware(oldest)).total_seconds() / 3600, 2
             )
+        truncated_ranges += truncated
         release.commit_tickets = keys
         release.enriched_at = utcnow()
         session.add(release)
@@ -256,6 +269,10 @@ def _sync(session: Session, targets: list[tuple[int, str]], since: datetime) -> 
         "added": added,
         "lead_times": enriched,
         "lead_time_errors": lead_errors,
+        # Releases whose compare range was not found (deleted tag); retried a few times.
+        "missing_ranges": missing,
+        # Ranges with more commits than were read: oldest commit and Jira keys incomplete.
+        "truncated_ranges": truncated_ranges,
         "errors": errors,
     }
 
