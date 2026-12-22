@@ -161,7 +161,7 @@ cd frontend && npm install && npm run dev  # UI on :5173, sends /api to :8000
 |---|---|---|
 | `TIAMAT_DATA_DIR` | `./data` (`/data` in Docker) | Where the SQLite file lives |
 | `TIAMAT_DATABASE_URL` | `sqlite:///$TIAMAT_DATA_DIR/tiamat.db` | Full SQLAlchemy URL |
-| `TIAMAT_CORS_ORIGINS` | `http://localhost:5173` | Comma-separated allowed origins |
+| `TIAMAT_CORS_ORIGINS` | `http://localhost:5173` | Comma-separated origins allowed to call the API from another port. Other sites' pages can't make changes (POST/PATCH/DELETE): those need the API's own origin or one of these. |
 | `TIAMAT_POLL_SECONDS` | `10` | How often running deploys are checked on GitHub |
 | `TIAMAT_ALLOWED_HOSTS` | `localhost,127.0.0.1,testserver` | Host names the API answers to. The API has no login, so keep this local. |
 | `TIAMAT_DISABLE_POLLER` | unset | Set to `1` to turn off the background run poller (tests do this) |

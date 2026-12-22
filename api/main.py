@@ -11,9 +11,10 @@ from contextlib import asynccontextmanager, suppress
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.trustedhost import TrustedHostMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from sqlmodel import Session
+from starlette.datastructures import Headers
 
 from api.config import ALLOWED_HOSTS, CORS_ORIGINS, ROOT_DIR
 from api.db import engine
@@ -61,7 +62,34 @@ async def lifespan(_: FastAPI):
             await loop
 
 
+SAFE_METHODS = {"GET", "HEAD", "OPTIONS"}
+
+
+class SameOriginWrites:
+    """Refuse writes sent by other web pages. JSON bodies already need a CORS preflight, but
+    a body-less POST (start a sync, dismiss a deployment) can be fired at localhost from any
+    site. Browsers send Origin on cross-origin POSTs; Sec-Fetch-Site covers the rest.
+    Clients that send neither (curl, tests) are not browsers and pass."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] == "http" and scope["method"] not in SAFE_METHODS:
+            headers = Headers(scope=scope)
+            origin = headers.get("origin")
+            own = f"{scope['scheme']}://{headers.get('host', '')}"
+            if (origin is not None and origin != own and origin not in CORS_ORIGINS) or (
+                origin is None and headers.get("sec-fetch-site") == "cross-site"
+            ):
+                response = JSONResponse({"detail": "Cross-site request refused"}, status_code=403)
+                await response(scope, receive, send)
+                return
+        await self.app(scope, receive, send)
+
+
 app = FastAPI(title="Tiamat", lifespan=lifespan)
+app.add_middleware(SameOriginWrites)
 # The API has no auth: only answer requests addressed to this machine (blocks DNS rebinding).
 app.add_middleware(TrustedHostMiddleware, allowed_hosts=ALLOWED_HOSTS)
 app.add_middleware(

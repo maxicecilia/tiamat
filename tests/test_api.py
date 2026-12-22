@@ -292,3 +292,33 @@ def test_star_limit(client):
         client.patch(f"/api/projects/{pid}", json={"starred": False})
     for pid in extra:
         client.delete(f"/api/projects/{pid}")
+
+
+def test_cross_site_writes_are_refused(client, monkeypatch):
+    from services import github_api as gh
+
+    monkeypatch.setattr(gh, "is_configured", lambda: False)  # sync answers 503, no work
+    url = "/api/releases/sync"
+    assert client.post(url, headers={"Origin": "https://evil.example"}).status_code == 403
+    assert client.post(url, headers={"Origin": "null"}).status_code == 403
+    assert client.post(url, headers={"Sec-Fetch-Site": "cross-site"}).status_code == 403
+    assert client.post("/api/deployments/1/dismiss", headers={"Origin": "http://x"}).status_code == 403
+    # Reads are not affected.
+    assert client.get("/api/health", headers={"Origin": "https://evil.example"}).status_code == 200
+
+
+def test_same_origin_and_dev_server_writes_pass(client, monkeypatch):
+    from services import github_api as gh
+
+    monkeypatch.setattr(gh, "is_configured", lambda: False)
+    url = "/api/releases/sync"
+    assert client.post(url).status_code == 503  # no Origin: not a browser page
+    assert client.post(url, headers={"Origin": "http://testserver"}).status_code == 503
+    assert client.post(url, headers={"Origin": "http://localhost:5173"}).status_code == 503
+    assert client.post(url, headers={"Sec-Fetch-Site": "same-origin"}).status_code == 503
+    # CORS preflights still reach the CORS middleware.
+    preflight = client.options(
+        url,
+        headers={"Origin": "http://localhost:5173", "Access-Control-Request-Method": "POST"},
+    )
+    assert preflight.status_code == 200
