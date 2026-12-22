@@ -13,6 +13,7 @@ import {
 } from 'recharts'
 import type { NameType, ValueType } from 'recharts/types/component/DefaultTooltipContent'
 import { useTeamColors } from '@/hooks/useTeamColors'
+import { cn } from '@/lib/utils'
 
 /** One x position: a month or a day, with each team's value there. */
 export type TeamPoint = {
@@ -39,11 +40,33 @@ type Props = {
   unit: string
   integer?: boolean
   height?: number
+  /** Colours for series that aren't teams (e.g. an overall line); teams use their slot. */
+  colors?: Record<string, string>
+  /** Called with a point's key when it is clicked. */
+  onSelect?: (key: string) => void
 }
 
 /** One series per team in the same chart, with a legend and a per-team tooltip. */
-export function TeamChart({ points, teams, kind, format, axisFormat = format, unit, integer = false, height = 220 }: Props) {
-  const colorOf = useTeamColors()
+export function TeamChart({
+  points,
+  teams,
+  kind,
+  format,
+  axisFormat = format,
+  unit,
+  integer = false,
+  height = 220,
+  colors,
+  onSelect,
+}: Props) {
+  const teamColor = useTeamColors()
+  const colorOf = (series: string) => colors?.[series] ?? teamColor(series)
+  const select = onSelect
+    ? (state: { activeTooltipIndex?: number | string | null }) => {
+        const point = points[Number(state.activeTooltipIndex)]
+        if (state.activeTooltipIndex != null && point) onSelect(point.key)
+      }
+    : undefined
   const rows = points.map((p) => ({ ...p.values, name: p.partial ? `${p.label}*` : p.label, point: p }))
   const asBars = kind === 'bar' || points.length === 1
   const dense = points.length > 20
@@ -90,10 +113,17 @@ export function TeamChart({ points, teams, kind, format, axisFormat = format, un
           </li>
         ))}
       </ul>
-      <div role="img" aria-label={summary}>
+      <div role="img" aria-label={summary} className={cn(onSelect && 'cursor-pointer')}>
         <ResponsiveContainer width="100%" height={height}>
           {asBars ? (
-            <BarChart data={rows} margin={{ top: 8, right: 8, bottom: 0, left: 0 }} barGap={2} barCategoryGap="20%" accessibilityLayer>
+            <BarChart
+              data={rows}
+              margin={{ top: 8, right: 8, bottom: 0, left: 0 }}
+              barGap={2}
+              barCategoryGap="20%"
+              accessibilityLayer
+              onClick={select}
+            >
               {axes}
               {teams.map((t) => (
                 <Bar key={t} dataKey={t} name={t} maxBarSize={18} radius={[4, 4, 0, 0]} isAnimationActive={false}>
@@ -104,7 +134,7 @@ export function TeamChart({ points, teams, kind, format, axisFormat = format, un
               ))}
             </BarChart>
           ) : (
-            <LineChart data={rows} margin={{ top: 8, right: 8, bottom: 0, left: 0 }} accessibilityLayer>
+            <LineChart data={rows} margin={{ top: 8, right: 8, bottom: 0, left: 0 }} accessibilityLayer onClick={select}>
               {axes}
               {teams.map((t) => (
                 <Line
