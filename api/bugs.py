@@ -16,7 +16,8 @@ Days are UTC calendar days.
 
 The sync fetches, per run, every bug updated since the previous run plus every open bug,
 so the backlog stays right without refetching history. Projects new to the sync get the
-whole window. A stored open bug the search no longer returns was deleted, moved to another
+whole window, and so does every project when a sync asks for more days than any before.
+A stored open bug the search no longer returns was deleted, moved to another
 project or retyped: it is fetched by id and updated (so it stops counting) or deleted.
 Only bugs of the teams' current Jira projects and JIRA_BUG_TYPES are counted.
 """
@@ -186,7 +187,13 @@ def sync_bugs(session: Session, days: int = 365, run: SyncRun | None = None) -> 
             if not keys:
                 raise jira.JiraError("No team has Jira projects (Settings → Teams & tags)")
             previous = _last_success(session)
-            known = set((previous.details or {}).get("projects", [])) if previous else set()
+            prev = (previous.details or {}) if previous else {}
+            known = set(prev.get("projects", []))
+            covered = prev.get("history_days", prev.get("days", 0))
+            if days > covered:
+                known = set()  # a longer window than synced so far: refetch it for every project
+            # Days of history every project has (a lower bound, as time passes).
+            details["history_days"] = max(days, covered) if known >= set(keys) else days
             window_since = started - timedelta(days=days)
             # Projects already synced only need what changed since; new ones get the window.
             groups: list[tuple[datetime, list[str]]] = []
