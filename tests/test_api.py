@@ -36,6 +36,7 @@ def test_seed_is_idempotent_and_keeps_edits(client):
             "workflow_presets": 0,
             "team_memberships": 0,
             "jira_projects": 0,
+            "metrics_only": 0,
         }
     assert [t["name"] for t in _by_repo(client)["acme/api"]["teams"]] == ["platform"]
 

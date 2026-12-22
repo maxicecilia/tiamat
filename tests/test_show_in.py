@@ -8,8 +8,9 @@ from sqlmodel import Session, select
 from api import metrics, queue
 from api.db import engine
 from api.migrate import alembic_config
-from api.models import Release, SyncRun
+from api.models import Project, Release, SyncRun
 from api.routers import deploys as deploys_router
+from api.seed import seed_metrics_only_projects
 from services import github_api as gh
 
 NOW = datetime(2026, 11, 18, 12, tzinfo=UTC)
@@ -192,3 +193,27 @@ def test_deploy_and_release_refused_when_hidden_from_deploys(client, monkeypatch
     r = client.post(f"/api/projects/{stats_id}/releases", json={"bump": "patch", "target": "main"})
     assert r.status_code == 422
 
+
+def test_seed_creates_metrics_only_repos_once(client, monkeypatch):
+    monkeypatch.setenv("METRICS_ONLY_REPOSITORIES", "acme/reports, acme/api")
+    monkeypatch.setenv("ML_REPOSITORIES", "acme/reports")
+    with Session(engine) as s:
+        # acme/api already exists: left as the dashboard has it.
+        assert seed_metrics_only_projects(s) == 1
+    by_repo = {p["repo"]: p for p in client.get("/api/projects").json()}
+    reports = by_repo["acme/reports"]
+    assert (reports["show_in_queue"], reports["show_in_deploys"], reports["show_in_metrics"]) == (
+        False,
+        False,
+        True,
+    )
+    assert [t["name"] for t in reports["teams"]] == ["ml"]
+    assert by_repo["acme/api"]["show_in_deploys"] is True
+
+    client.delete(f"/api/projects/{reports['id']}")
+    with Session(engine) as s:
+        assert seed_metrics_only_projects(s) == 0
+        assert not s.exec(select(Project).where(Project.repo == "acme/reports")).first()
+        for run in s.exec(select(SyncRun).where(SyncRun.kind == "seed-metrics-only")):
+            s.delete(run)
+        s.commit()
