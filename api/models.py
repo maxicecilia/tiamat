@@ -129,9 +129,10 @@ class Release(SQLModel, table=True):
     tag: str
     name: str | None = None
     url: str | None = None
+    # When the release was published; metrics bucket and measure lead time from it.
     published_at: datetime = Field(index=True)
-    # GitHub's release `created_at`; `stats` buckets and measures lead time from it,
-    # so metrics use it too (falling back to published_at).
+    # GitHub's release `created_at`: the tagged commit's date. A change means the tag was
+    # re-created.
     created_at: datetime | None = Field(default=None, index=True)
     # GitHub prereleases are listed but are not deploys: metrics and lead-time pairing
     # skip them.
