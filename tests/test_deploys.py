@@ -57,7 +57,7 @@ class FakeGitHub:
         value = self.commit_dates.get((repo, head))
         if isinstance(value, Exception):
             raise value
-        return value, self.commit_messages.get((repo, head), [])
+        return value, self.commit_messages.get((repo, head), []), False
 
     def list_releases(self, repo, since):
         if repo in self.releases and isinstance(self.releases[repo], Exception):
@@ -542,3 +542,39 @@ def test_releases_are_timed_by_published_at(client, fake_gh):
     with Session(engine) as s:
         r = s.exec(select(Release).where(Release.tag == "6.1.0")).one()
         assert r.lead_time_hours == 96.0
+
+
+def test_missing_compare_range_is_retried_then_given_up(client, fake_gh):
+    fake_gh.releases = {
+        "acme/api": [_rel("7.1.0", "2026-11-10T10:00:00Z"), _rel("7.0.0", "2026-11-01T10:00:00Z")]
+    }
+    fake_gh.commit_dates = {("acme/api", "7.1.0"): gh.GitHubError("Not Found", 404)}
+    for attempt in range(1, releases.MAX_ENRICH_ATTEMPTS):
+        run = _sync(client)
+        assert run["status"] == "success"  # a deleted tag is not a sync error
+        assert run["details"]["missing_ranges"] == 1
+        with Session(engine) as s:
+            r = s.exec(select(Release).where(Release.tag == "7.1.0")).one()
+            assert (r.enriched_at, r.enrich_attempts) == (None, attempt)
+    _sync(client)
+    with Session(engine) as s:
+        r = s.exec(select(Release).where(Release.tag == "7.1.0")).one()
+        assert r.enriched_at is not None
+        assert (r.lead_time_hours, r.commit_tickets) == (None, [])
+    fake_gh.compares.clear()
+    _sync(client)
+    assert fake_gh.compares == []
+
+
+def test_compare_range_found_on_retry(client, fake_gh):
+    fake_gh.releases = {
+        "acme/api": [_rel("8.1.0", "2026-11-10T10:00:00Z"), _rel("8.0.0", "2026-11-01T10:00:00Z")]
+    }
+    fake_gh.commit_dates = {("acme/api", "8.1.0"): gh.GitHubError("Not Found", 404)}
+    _sync(client)
+    fake_gh.commit_dates = {("acme/api", "8.1.0"): datetime(2026, 11, 9, 10, tzinfo=UTC)}
+    fake_gh.commit_messages = {("acme/api", "8.1.0"): ["S3-9 fix"]}
+    _sync(client)
+    with Session(engine) as s:
+        r = s.exec(select(Release).where(Release.tag == "8.1.0")).one()
+        assert (r.lead_time_hours, r.commit_tickets) == (24.0, ["S3-9"])

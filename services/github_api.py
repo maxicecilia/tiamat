@@ -189,23 +189,34 @@ def list_releases_since(repo: str, since: datetime, max_pages: int = 10) -> list
     return found
 
 
-def release_range(repo: str, base: str, head: str) -> tuple[datetime | None, list[str]]:
-    """Commits in base...head: (author date of the oldest one, every commit message).
+COMPARE_PAGE = 100
+MAX_COMPARE_PAGES = 10
+
+
+def release_range(repo: str, base: str, head: str) -> tuple[datetime | None, list[str], bool]:
+    """Commits in base...head: (author date of the oldest one, every commit message,
+    whether more than MAX_COMPARE_PAGES pages of commits were left unread).
 
     The date is the start of lead time for changes; the messages carry the Jira keys
-    that split a shared project between teams. A deleted tag gives (None, []).
+    that split a shared project between teams. A deleted tag raises GitHubError (404).
     """
-    try:
-        data = _get_json(repo, f"repos/{repo}/compare/{base}...{head}")
-    except GitHubError as exc:
-        if exc.status == 404:
-            return None, []  # tag deleted or unrelated histories
-        raise
-    commits = data.get("commits") or []
+    path = f"repos/{repo}/compare/{base}...{head}"
+    commits: list[dict] = []
+    total = 0
+    for page in range(1, MAX_COMPARE_PAGES + 1):
+        data = _get_json(repo, path, per_page=COMPARE_PAGE, page=page)
+        batch = data.get("commits") or []
+        commits += batch
+        total = data.get("total_commits", len(commits))
+        if len(batch) < COMPARE_PAGE or len(commits) >= total:
+            break
     messages = [(c.get("commit") or {}).get("message") or "" for c in commits]
+    truncated = len(commits) < total
     if not commits:
-        return None, messages
-    return parse_time(commits[0].get("commit", {}).get("author", {}).get("date")), messages
+        return None, messages, truncated
+    # Pages are in chronological order, so the first commit is the oldest.
+    oldest = parse_time(commits[0].get("commit", {}).get("author", {}).get("date"))
+    return oldest, messages, truncated
 
 
 def compare_branches(repo: str, base: str, head: str, max_commits: int = 50) -> dict:
