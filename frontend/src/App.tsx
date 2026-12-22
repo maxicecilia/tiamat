@@ -1,6 +1,6 @@
-import { BarChart3, GitPullRequest, Rocket, Settings, Sparkles } from 'lucide-react'
+import { BarChart3, GitPullRequest, Rocket, Settings } from 'lucide-react'
 import { lazy, Suspense } from 'react'
-import { NavLink, Navigate, Route, Routes, useLocation, useParams } from 'react-router-dom'
+import { NavLink, Navigate, Route, Routes, useLocation } from 'react-router-dom'
 import { ThemeToggle } from '@/components/ThemeToggle'
 import { SKINS, useTheme } from '@/lib/theme'
 import { cn } from '@/lib/utils'
@@ -15,8 +15,6 @@ import WorkflowsPage from '@/pages/WorkflowsPage'
 
 // Charts pull in recharts; load that page on demand.
 const MetricsPage = lazy(() => import('@/pages/MetricsPage'))
-const ReviewChatPage = lazy(() => import('@/pages/ReviewChatPage'))
-const ReviewsPage = lazy(() => import('@/pages/ReviewsPage'))
 
 type Head = 'red' | 'white' | 'black' | 'green' | 'blue'
 
@@ -32,7 +30,6 @@ const HEADS: Record<Head, { color: string; title: string }> = {
 
 const nav: { to: string; label: string; icon: typeof Rocket; head: Head }[] = [
   { to: '/prs', label: 'PR Queue', icon: GitPullRequest, head: 'green' },
-  { to: '/reviews', label: 'Reviews', icon: Sparkles, head: 'blue' },
   { to: '/deploys', label: 'Deploys', icon: Rocket, head: 'red' },
   { to: '/metrics', label: 'Metrics', icon: BarChart3, head: 'white' },
   { to: '/settings', label: 'Settings', icon: Settings, head: 'black' },
@@ -94,23 +91,6 @@ export default function App() {
             }
           />
           <Route path="/prs" element={<PrQueuePage />} />
-          <Route
-            path="/reviews"
-            element={
-              <Suspense fallback={null}>
-                <ReviewsPage />
-              </Suspense>
-            }
-          />
-          <Route
-            path="/reviews/:id"
-            element={
-              <Suspense fallback={null}>
-                <ReviewChatPage />
-              </Suspense>
-            }
-          />
-          <Route path="/prs/review/:id" element={<OldReviewLink />} />
           <Route path="/settings" element={<SettingsPage />}>
             <Route index element={<Navigate to="/settings/projects" replace />} />
             <Route path="projects" element={<ProjectsPage />} />
@@ -129,7 +109,3 @@ export default function App() {
   )
 }
 
-function OldReviewLink() {
-  const { id } = useParams()
-  return <Navigate to={`/reviews/${id}`} replace />
-}
