@@ -321,3 +321,18 @@ def test_get_issue_returns_none_when_jira_has_no_such_issue(monkeypatch):
     assert bugs.jira.get_issue(2) is None
     assert urls[0][:2] == ("GET", "https://example.atlassian.net/rest/api/3/issue/1")
     assert "resolutiondate" in urls[0][2]["fields"]
+
+
+def test_longer_window_refetches_every_project(jira, monkeypatch):
+    with Session(engine) as s:
+        first = bugs.sync_bugs(s, days=30)
+        assert first.details["history_days"] == 30
+        later = datetime(2026, 11, 20, 18, tzinfo=UTC)
+        monkeypatch.setattr(bugs, "utcnow", lambda: later)
+        shorter = bugs.sync_bugs(s, days=10, run=bugs.SyncRun(kind=bugs.SYNC_KIND, started_at=later))
+        assert shorter.details["history_days"] == 30
+        longer = bugs.sync_bugs(s, days=60, run=bugs.SyncRun(kind=bugs.SYNC_KIND, started_at=later))
+        assert longer.details["history_days"] == 60
+    assert '"-421m"' in jira[1]  # incremental
+    assert 'project in ("CMP", "FND", "ML", "S3")' in jira[2]
+    assert '"-86401m"' in jira[2]  # the whole 60 days again

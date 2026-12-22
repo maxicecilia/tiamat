@@ -42,14 +42,24 @@ function useBugSync() {
     }
   }, [latest.data, qc])
   const start = useMutation({
-    mutationFn: () => api.syncBugs(),
+    mutationFn: (days: number) => api.syncBugs(days),
     onSuccess: async (run) => {
       await qc.cancelQueries({ queryKey: ['bug-sync'] })
       qc.setQueryData(['bug-sync'], run)
     },
     onError: (e) => toast.error(e.message),
   })
-  return { latest: latest.data, running: latest.data?.status === 'running' || start.isPending, start: () => start.mutate() }
+  return {
+    latest: latest.data,
+    running: latest.data?.status === 'running' || start.isPending,
+    start: (days: number) => start.mutate(days),
+  }
+}
+
+/** Days of history a sync needs to cover `start` (at least a year; the API allows 730). */
+function syncDays(start: string): number {
+  const days = Math.ceil((Date.now() - new Date(`${start}T00:00:00Z`).getTime()) / 86_400_000) + 1
+  return Math.min(730, Math.max(365, days))
 }
 
 /** Created vs resolved Jira bugs per day for the selected team (or all teams). */
@@ -91,7 +101,7 @@ export function BugsSection({
           <Button
             variant="outline"
             size="sm"
-            onClick={sync.start}
+            onClick={() => sync.start(syncDays(start))}
             disabled={sync.running || jiraConfigured === false}
             title={jiraConfigured === false ? 'Set JIRA_URL, JIRA_USER and JIRA_TOKEN' : undefined}
           >
@@ -105,7 +115,7 @@ export function BugsSection({
       {bugs.error && <p className="text-sm text-destructive">Could not load bugs: {bugs.error.message}</p>}
       {b && !b.synced_at && (
         <p className="rounded-lg border bg-muted/40 p-3 text-sm text-muted-foreground">
-          No Jira data yet. Use <strong className="text-foreground">Refresh Jira</strong> to fetch the last year of bugs.
+          No Jira data yet. Use <strong className="text-foreground">Refresh Jira</strong> to fetch bugs for this range.
         </p>
       )}
 
