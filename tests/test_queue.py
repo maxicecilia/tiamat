@@ -39,18 +39,34 @@ def _review(login, state):
 # --- classify ---------------------------------------------------------------------------
 
 
-def test_others_prs_are_pending():
-    assert queue.classify(_pr("ann"), ME) == "pending"
+def test_others_prs_are_other_open_prs():
+    assert queue.classify(_pr("ann"), ME) == "others"
 
 
 def test_ghost_author_is_someone_else():
-    assert queue.classify(_pr(author={"login": None, "bot": False}), ME) == "pending"
-    assert queue.classify(_pr(author=None), ME) == "pending"
+    assert queue.classify(_pr(author={"login": None, "bot": False}), ME) == "others"
+    assert queue.classify(_pr(author=None), ME) == "others"
 
 
-@pytest.mark.parametrize("login", ["ann", ME])
-def test_drafts_never_show(login):
-    assert queue.classify(_pr(login, draft=True), ME) is None
+def test_review_requested_from_me_needs_my_review():
+    pr = _pr("ann", requested_reviewers=["bob", ME], participants=[ME])
+    assert queue.classify(pr, ME) == "needs_review"
+    # A team request doesn't say whether I'm in that team.
+    assert queue.classify(_pr("ann", requested_teams=[ME]), ME) == "others"
+
+
+def test_others_pr_i_took_part_in_is_reviewed_by_me():
+    assert queue.classify(_pr("ann", participants=["bob", ME]), ME) == "reviewed"
+
+
+def test_drafts_are_classified_like_any_pr():
+    assert queue.classify(_pr("ann", draft=True), ME) == "others"
+    pr = _pr(draft=True, reviews=[], unresolved_threads=0, issue_comment_authors=[])
+    assert queue.classify(pr, ME) == "mine_waiting"
+
+
+def test_approved_draft_needs_my_action_not_a_merge():
+    assert queue.classify(_pr(draft=True, review_decision="approved"), ME) == "mine_action"
 
 
 @pytest.mark.parametrize(
@@ -62,18 +78,20 @@ def test_drafts_never_show(login):
         ("dependabot-preview", True),
     ],
 )
-def test_dependabot_is_excluded(login, bot):
+def test_dependabot_is_a_bot(login, bot):
     assert queue.is_dependabot({"login": login, "bot": bot})
-    assert queue.classify(_pr(login, bot), ME) is None
+    assert queue.is_bot({"login": login, "bot": bot})
+    assert queue.classify(_pr(login, bot), ME) == "others"
 
 
 def test_non_bot_dependabot_lookalike_is_a_person():
-    assert queue.classify(_pr("dependabot-fan"), ME) == "pending"
+    assert not queue.is_bot({"login": "dependabot-fan", "bot": False})
+    assert queue.is_bot({"login": "renovate", "bot": True})
 
 
 def test_mine_means_the_default_token_user_not_the_org_viewer():
     # A PR by an org token's service account is someone else's.
-    assert queue.classify(_pr("acme-bot-svc"), ME) == "pending"
+    assert queue.classify(_pr("acme-bot-svc"), ME) == "others"
 
 
 def test_my_pr_without_feedback_is_waiting():
@@ -93,8 +111,8 @@ def test_my_pr_without_feedback_is_waiting():
     ],
     ids=["changes-requested", "unresolved-thread", "comment-only-review", "issue-comment"],
 )
-def test_my_pr_with_feedback_is_commented(details):
-    assert queue.classify(_pr(**details), ME) == "mine_commented"
+def test_my_pr_with_feedback_needs_my_action(details):
+    assert queue.classify(_pr(**details), ME) == "mine_action"
 
 
 def test_ghost_commenters_do_not_count():
@@ -107,16 +125,33 @@ def test_my_own_comments_do_not_count():
     assert queue.classify(pr, ME) == "mine_waiting"
 
 
-def test_approved_wins_even_with_open_threads():
+def test_ready_follows_review_decision_even_with_open_threads():
     pr = _pr(
-        reviews=[_review("ann", "APPROVED")], unresolved_threads=2, issue_comment_authors=["bob"]
+        review_decision="approved",
+        reviews=[_review("ann", "APPROVED")],
+        unresolved_threads=2,
+        issue_comment_authors=["bob"],
     )
-    assert queue.classify(pr, ME) == "mine_approved"
+    assert queue.classify(pr, ME) == "mine_ready"
 
 
-def test_later_changes_requested_undoes_approval():
-    pr = _pr(reviews=[_review("ann", "APPROVED"), _review("bob", "CHANGES_REQUESTED")])
-    assert queue.classify(pr, ME) == "mine_commented"
+def test_one_approval_is_not_ready_when_more_reviews_are_required():
+    # E.g. two approvals or a code owner required: GitHub still says REVIEW_REQUIRED.
+    pr = _pr(review_decision="review_required", reviews=[_review("ann", "APPROVED")])
+    assert queue.classify(pr, ME) == "mine_waiting"
+
+
+def test_without_a_review_decision_one_approval_is_ready():
+    pr = _pr(review_decision=None, reviews=[_review("ann", "APPROVED")])
+    assert queue.classify(pr, ME) == "mine_ready"
+
+
+def test_without_a_review_decision_changes_requested_undoes_approval():
+    pr = _pr(
+        review_decision=None,
+        reviews=[_review("ann", "APPROVED"), _review("bob", "CHANGES_REQUESTED")],
+    )
+    assert queue.classify(pr, ME) == "mine_action"
 
 
 # --- allowed methods --------------------------------------------------------------------
@@ -202,7 +237,7 @@ def _details(reviews=(), threads=0, comments=(), state="clean", feedback=None, c
     }
 
 
-def test_others_prs_with_commits_since_my_feedback_are_mine_pending(github):
+def test_others_prs_with_commits_since_my_feedback_need_my_review(github):
     mine_then_commit = {"feedback": {ME: "2026-11-03T10:00:00Z"}, "commit_at": "2026-11-04T10:00:00Z"}
     github["repos"]["acme/api"] = _listing(
         _pr("ann", id="B1", number=1, participants=[ME]),
@@ -221,26 +256,48 @@ def test_others_prs_with_commits_since_my_feedback_are_mine_pending(github):
         "B6": _details(**mine_then_commit),
     }
     out = queue.build_queue([_project(1, "acme/api")])
-    assert [r["number"] for r in out["mine_commented"]] == [1, 5]
-    assert [r["number"] for r in out["pending"]] == [2, 3, 4]
+    assert [r["number"] for r in out["needs_review"]] == [1, 5, 6]
+    assert [r["number"] for r in out["reviewed"]] == [2, 3]
+    assert [r["number"] for r in out["others"]] == [4]
+    flags = {r["number"]: (r["draft"], r["is_bot"]) for r in out["needs_review"]}
+    assert flags == {1: (False, False), 5: (False, True), 6: (True, False)}
     assert out["errors"] == []
 
 
-def test_followed_pr_with_failed_details_stays_pending_and_is_reported(github):
+def test_followed_pr_with_failed_details_stays_reviewed_and_is_reported(github):
     github["repos"]["acme/api"] = _listing(_pr("ann", id="B1", participants=[ME]))
     github["details_fail"] = gh.GitHubError("Bad gateway", 502)
     out = queue.build_queue([_project(1, "acme/api")])
-    assert [r["number"] for r in out["pending"]] == [1]
-    assert out["mine_commented"] == []
+    assert [r["number"] for r in out["reviewed"]] == [1]
+    assert out["needs_review"] == []
     assert out["errors"] == [
         {"project_id": 1, "repo": "acme/api", "error": "Could not read reviews: Bad gateway"}
     ]
 
 
+def test_rows_carry_ci_size_labels_and_review_requests(github):
+    github["repos"]["acme/api"] = _listing(
+        _pr(
+            "ann",
+            id="A1",
+            ci_state="failure",
+            additions=12,
+            deletions=3,
+            labels=["bug"],
+            requested_reviewers=[ME],
+            requested_teams=["platform"],
+        )
+    )
+    [row] = queue.build_queue([_project(1, "acme/api")])["needs_review"]
+    assert row["ci_state"] == "failure"
+    assert (row["additions"], row["deletions"], row["labels"]) == (12, 3, ["bug"])
+    assert (row["requested_reviewers"], row["requested_teams"]) == ([ME], ["platform"])
+
+
 def test_build_queue_sorts_rows_into_sections(github, monkeypatch):
     github["repos"]["acme/api"] = _listing(
         _pr("ann", id="A1", number=1),
-        _pr(ME, id="A2", number=2, base="main", head="release"),
+        _pr(ME, id="A2", number=2, base="main", head="release", review_decision="approved"),
         _pr(ME, id="A3", number=3),
         _pr("dependabot[bot]", True, id="A4", number=4),
         _pr(ME, id="A5", number=5),
@@ -254,10 +311,10 @@ def test_build_queue_sorts_rows_into_sections(github, monkeypatch):
     }
     out = queue.build_queue([_project(1, "acme/api", teams=["platform"])])
     assert out["me"] == ME
-    assert [r["number"] for r in out["pending"]] == [1]
-    assert [r["number"] for r in out["mine_commented"]] == [3]
+    assert [r["number"] for r in out["others"]] == [1, 4]
+    assert [r["number"] for r in out["mine_action"]] == [3]
     assert [r["number"] for r in out["mine_waiting"]] == [5]
-    [approved] = out["mine_approved"]
+    [approved] = out["mine_ready"]
     assert approved["number"] == 2
     assert approved["unresolved_threads"] == 2
     assert approved["approved_by"] == ["ann"]
@@ -265,7 +322,7 @@ def test_build_queue_sorts_rows_into_sections(github, monkeypatch):
     assert approved["allowed_methods"] == ["merge"]
     assert approved["mergeable_state"] == "clean"
     assert approved["teams"] == ["platform"]
-    assert out["mine_commented"][0]["allowed_methods"] == ["merge", "squash", "rebase"]
+    assert out["mine_action"][0]["allowed_methods"] == ["merge", "squash", "rebase"]
     assert out["truncated"] == [{"project_id": 1, "repo": "acme/api"}]
     assert out["errors"] == []
 
@@ -281,7 +338,7 @@ def test_one_failing_chunk_reports_each_of_its_repos(github, monkeypatch):
         {"project_id": 1, "repo": "acme/a", "error": "Bad credentials"},
         {"project_id": 2, "repo": "acme/b", "error": "Bad credentials"},
     ]
-    assert [r["repo"] for r in out["pending"]] == ["acme/c"]
+    assert [r["repo"] for r in out["others"]] == ["acme/c"]
 
 
 @pytest.mark.parametrize(
@@ -308,7 +365,7 @@ def test_timed_out_chunk_is_split_until_only_the_bad_repo_fails(github, monkeypa
         ["acme/c", "acme/d"],
     ]
     assert out["errors"] == [{"project_id": 1, "repo": "acme/a", "error": str(exc)}]
-    assert sorted(r["number"] for r in out["pending"]) == [1, 2]
+    assert sorted(r["number"] for r in out["others"]) == [1, 2]
 
 
 @pytest.mark.parametrize(
@@ -337,7 +394,7 @@ def test_open_prs_are_paged_past_the_first_page(github):
     github["pages"][("acme/api", "c2")] = _listing(_pr("cat", id="P3", number=3))
     out = queue.build_queue([_project(1, "acme/api"), _project(2, "acme/web")])
     assert github["calls"][1:] == [["acme/api"], ["acme/api"]]
-    assert sorted(r["number"] for r in out["pending"]) == [1, 2, 3, 9]
+    assert sorted(r["number"] for r in out["others"]) == [1, 2, 3, 9]
     assert out["truncated"] == [] and out["errors"] == []
 
 
@@ -346,7 +403,7 @@ def test_paging_stops_at_max_pages_as_truncated(github, monkeypatch):
     github["repos"]["acme/api"] = _listing(_pr("ann", id="P1", number=1), cursor="c1")
     github["pages"][("acme/api", "c1")] = _listing(_pr("ann", id="P2", number=2), cursor="c2")
     out = queue.build_queue([_project(1, "acme/api")])
-    assert [r["number"] for r in out["pending"]] == [1, 2]
+    assert [r["number"] for r in out["others"]] == [1, 2]
     assert out["truncated"] == [{"project_id": 1, "repo": "acme/api"}]
 
 
@@ -354,7 +411,7 @@ def test_failed_later_page_keeps_earlier_prs_and_reports_both(github):
     github["repos"]["acme/api"] = _listing(_pr("ann", id="P1", number=1), cursor="c1")
     github["pages"][("acme/api", "c1")] = gh.GitHubError("Bad gateway", 502)
     out = queue.build_queue([_project(1, "acme/api")])
-    assert [r["number"] for r in out["pending"]] == [1]
+    assert [r["number"] for r in out["others"]] == [1]
     assert out["truncated"] == [{"project_id": 1, "repo": "acme/api"}]
     assert out["errors"] == [
         {"project_id": 1, "repo": "acme/api", "error": "Could not load more open PRs: Bad gateway"}
@@ -367,7 +424,7 @@ def test_partly_readable_repo_shows_its_prs_and_an_error(github):
         _pr("ann", id="P1", number=1), error="1 open PR not shown: Timeout"
     )
     out = queue.build_queue([_project(1, "acme/api")])
-    assert [r["number"] for r in out["pending"]] == [1]
+    assert [r["number"] for r in out["others"]] == [1]
     assert out["errors"] == [
         {"project_id": 1, "repo": "acme/api", "error": "1 open PR not shown: Timeout"}
     ]
@@ -383,7 +440,7 @@ def test_projects_sharing_a_repo_share_its_prs(github):
     api.name, web.name = "mono-api", "mono-web"
     out = queue.build_queue([api, web])
     assert github["calls"] == [["acme/mono"]]
-    plain, release = sorted(out["pending"], key=lambda r: r["number"])
+    plain, release = sorted(out["others"], key=lambda r: r["number"])
     assert plain["project_names"] == release["project_names"] == ["mono-api", "mono-web"]
     assert plain["teams"] == ["platform", "web"]
     assert (plain["project_id"], plain["release_flow"]) == (1, False)
@@ -412,16 +469,18 @@ def test_all_chunks_failing_raises(github, monkeypatch):
         queue.build_queue([_project(1, "acme/a")])
 
 
-def test_failed_details_stay_visible_as_unknown_and_never_approved(github):
-    github["repos"]["acme/api"] = _listing(_pr(ME, id="A2", number=2), _pr("ann", id="A1"))
+def test_failed_details_stay_visible_as_unknown_and_never_ready(github):
+    github["repos"]["acme/api"] = _listing(
+        _pr(ME, id="A2", number=2, review_decision="approved"), _pr("ann", id="A1")
+    )
     github["details"] = {"A2": _details([_review("ann", "APPROVED")])}
     github["details_fail"] = gh.GitHubError("Something went wrong", 502)
     out = queue.build_queue([_project(1, "acme/api")])
-    assert out["mine_approved"] == []
-    [row] = out["mine_commented"]
+    assert out["mine_ready"] == []
+    [row] = out["mine_action"]
     assert row["number"] == 2
     assert row["mergeable_state"] == "unknown" and row["details_error"] is True
-    assert out["pending"][0]["details_error"] is False
+    assert out["others"][0]["details_error"] is False
     assert out["errors"] == [
         {
             "project_id": 1,
@@ -433,12 +492,14 @@ def test_failed_details_stay_visible_as_unknown_and_never_approved(github):
 
 def test_details_missing_from_answer_count_as_failed(github):
     # A2 comes back; A3 is a null node in GitHub's partial answer.
-    github["repos"]["acme/api"] = _listing(_pr(ME, id="A2", number=2), _pr(ME, id="A3", number=3))
+    github["repos"]["acme/api"] = _listing(
+        _pr(ME, id="A2", number=2, review_decision="approved"), _pr(ME, id="A3", number=3)
+    )
     github["details"] = {"A2": _details([_review("ann", "APPROVED")])}
     out = queue.build_queue([_project(1, "acme/api")])
-    assert [r["number"] for r in out["mine_approved"]] == [2]
-    assert out["mine_approved"][0]["details_error"] is False
-    [row] = out["mine_commented"]
+    assert [r["number"] for r in out["mine_ready"]] == [2]
+    assert out["mine_ready"][0]["details_error"] is False
+    [row] = out["mine_action"]
     assert (row["number"], row["mergeable_state"], row["details_error"]) == (3, "unknown", True)
     assert out["errors"] == [
         {
@@ -457,7 +518,7 @@ def test_unknown_token_user_raises(github, monkeypatch):
 
 # --- GET /api/pr-queue ------------------------------------------------------------------
 
-PENDING_KEYS = {
+ROW_KEYS = {
     "repo",
     "project_name",
     "number",
@@ -471,13 +532,21 @@ PENDING_KEYS = {
     "changes_requested_by",
     "review_decision",
     "last_activity",
+    "draft",
+    "is_bot",
+    "ci_state",
+    "additions",
+    "deletions",
+    "labels",
+    "requested_reviewers",
+    "requested_teams",
 }
 
 
 def test_pr_queue_endpoint(client, github):
     github["repos"]["acme/api"] = _listing(
         _pr("ann", id="A1", number=1),
-        _pr(ME, id="A2", number=2),
+        _pr(ME, id="A2", number=2, review_decision="approved"),
         _pr(ME, id="A3", number=3),
     )
     github["repos"]["acme/web"] = _listing(_pr("bob", id="W1", number=5))
@@ -494,16 +563,16 @@ def test_pr_queue_endpoint(client, github):
     assert res.status_code == 200
     out = res.json()
     assert not any("acme/web" in call for call in github["calls"])
-    [pending] = out["pending"]
-    assert PENDING_KEYS <= pending.keys()
-    assert pending["repo"] == "acme/api" and pending["author"] == {"login": "ann", "bot": False}
-    assert pending["review_decision"] == "review_required"
-    [commented] = out["mine_commented"]
-    assert PENDING_KEYS | {"unresolved_threads"} <= commented.keys()
+    [other] = out["others"]
+    assert ROW_KEYS <= other.keys()
+    assert other["repo"] == "acme/api" and other["author"] == {"login": "ann", "bot": False}
+    assert other["review_decision"] == "review_required"
+    [commented] = out["mine_action"]
+    assert ROW_KEYS | {"unresolved_threads"} <= commented.keys()
     assert commented["changes_requested_by"] == ["bob"] and commented["unresolved_threads"] == 1
-    assert [r["number"] for r in out["mine_approved"]] == [2]
+    assert [r["number"] for r in out["mine_ready"]] == [2]
     assert out["mine_waiting"] == []
-    assert {"fetched_at", "me", "errors", "truncated"} <= out.keys()
+    assert {"fetched_at", "me", "errors", "truncated", *queue.SECTIONS} <= out.keys()
 
 
 def test_pr_queue_without_token_is_503(client, monkeypatch):

@@ -2,7 +2,8 @@
 
 Live from GitHub GraphQL in two passes: a slim pass over every repo (grouped by token,
 in chunks, paged up to MAX_PAGES), then review details for your own PRs and for others'
-PRs you commented on. "You" is the GITHUB_TOKEN user.
+PRs you commented on. "You" is the GITHUB_TOKEN user. Drafts and bot PRs are returned
+flagged (`draft`, `is_bot`); the UI hides them by default.
 """
 
 import logging
@@ -18,7 +19,7 @@ from services import github_api as gh
 
 log = logging.getLogger("tiamat.queue")
 
-CHUNK = 15  # repos per pass-1 query; a chunk that times out is split in half and retried
+CHUNK = 10  # repos per pass-1 query; a chunk that times out is split in half and retried
 MAX_PAGES = 10  # pass-1 pages per repo (of gh.OPEN_PULLS_PAGE); beyond that it is "truncated"
 DETAILS_CHUNK = 100  # PR ids per pass-2 query (GitHub's `nodes` limit)
 DEPENDABOT_LOGINS = {"dependabot", "dependabot[bot]", "app/dependabot"}
@@ -53,23 +54,34 @@ def has_commits_since_my_feedback(pr: dict, me: str) -> bool:
     )
 
 
-def classify(pr: dict, me: str) -> str | None:
-    """Which section a PR belongs to: "pending", "mine_commented", "mine_waiting",
-    "mine_approved" or None (drafts and Dependabot).
+def is_bot(author: dict | None) -> bool:
+    return bool((author or {}).get("bot")) or is_dependabot(author)
+
+
+def is_ready(pr: dict) -> bool:
+    """GitHub's review decision says it is approved; a repo that doesn't require reviews has
+    no decision, so then at least one approval and nobody still requesting changes."""
+    decision = pr.get("review_decision")
+    if decision is not None:
+        return decision == "approved"
+    return gh.summarize_reviews(pr.get("reviews") or [])["approved"]
+
+
+def classify(pr: dict, me: str) -> str:
+    """Which section a PR belongs to: "mine_ready", "mine_action", "mine_waiting",
+    "needs_review", "reviewed" or "others". Drafts and bots are classified like any PR.
     Your PRs need their pass-2 details (reviews, unresolved_threads, issue_comment_authors);
-    others' PRs you commented on need them to move to "mine_commented"."""
-    if pr.get("draft"):
-        return None
+    others' PRs you commented on need them to spot commits pushed since."""
     author = pr.get("author")
     if (author or {}).get("login") != me:  # a deleted (ghost) author is someone else
-        if has_commits_since_my_feedback(pr, me):
-            return "mine_commented"
-        return None if is_dependabot(author) else "pending"
+        if me in (pr.get("requested_reviewers") or []) or has_commits_since_my_feedback(pr, me):
+            return "needs_review"
+        return "reviewed" if me in (pr.get("participants") or []) else "others"
 
+    ready = is_ready(pr)
+    if ready and not pr.get("draft"):
+        return "mine_ready"
     reviews = pr.get("reviews") or []
-    summary = gh.summarize_reviews(reviews)
-    if summary["approved"]:
-        return "mine_approved"
     commented = any(
         r.get("state") == "COMMENTED"
         and (login := (r.get("user") or {}).get("login"))
@@ -78,13 +90,17 @@ def classify(pr: dict, me: str) -> str | None:
     )
     others_commented = any(a and a != me for a in pr.get("issue_comment_authors") or [])
     if (
-        summary["changes_requested_by"]
+        gh.summarize_reviews(reviews)["changes_requested_by"]
         or (pr.get("unresolved_threads") or 0) > 0
         or commented
         or others_commented
+        or ready  # an approved draft: only you can mark it ready for review
     ):
-        return "mine_commented"
+        return "mine_action"
     return "mine_waiting"
+
+
+SECTIONS = ("mine_ready", "mine_action", "mine_waiting", "needs_review", "reviewed", "others")
 
 
 def _snapshot(project: Project) -> dict:
@@ -197,6 +213,14 @@ def _row(targets: list[dict], pr: dict, repo_allowed: dict) -> dict:
         "unresolved_threads": 0,
         "details_truncated": False,
         "details_error": False,
+        "draft": pr["draft"],
+        "is_bot": is_bot(author),
+        "ci_state": pr.get("ci_state"),
+        "additions": pr.get("additions"),
+        "deletions": pr.get("deletions"),
+        "labels": pr.get("labels") or [],
+        "requested_reviewers": pr.get("requested_reviewers") or [],
+        "requested_teams": pr.get("requested_teams") or [],
         "release_flow": release_flow,
         "allowed_methods": methods,
         "merge_disabled_reason": reason,
@@ -245,17 +269,13 @@ def build_queue(projects: list[Project]) -> dict:
         uncertain = next((f for f in failures if isinstance(f, gh.GitHubUncertain)), None)
         raise uncertain or failures[0]
 
-    # Pass 2: review details, with the token of each PR's repo, for my own non-draft PRs and
-    # for others' PRs I commented on (to spot commits pushed since).
-    mine = [
-        (pr, row) for pr, row in prs if not pr["draft"] and (pr["author"] or {}).get("login") == me
-    ]
+    # Pass 2: review details, with the token of each PR's repo, for my own PRs and for
+    # others' PRs I commented on (to spot commits pushed since).
+    mine = [(pr, row) for pr, row in prs if (pr["author"] or {}).get("login") == me]
     followed = [
         (pr, row)
         for pr, row in prs
-        if not pr["draft"]
-        and (pr["author"] or {}).get("login") != me
-        and me in (pr.get("participants") or [])
+        if (pr["author"] or {}).get("login") != me and me in (pr.get("participants") or [])
     ]
     by_group: dict[str, list[tuple[dict, dict]]] = defaultdict(list)
     for pr, row in mine + followed:
@@ -278,27 +298,22 @@ def build_queue(projects: list[Project]) -> dict:
                 missing = [i for i in ids if i not in result]
                 failed_ids |= dict.fromkeys(missing, "PR not returned by GitHub")
 
-    sections: dict[str, list[dict]] = {
-        "pending": [],
-        "mine_commented": [],
-        "mine_waiting": [],
-        "mine_approved": [],
-    }
+    sections: dict[str, list[dict]] = {name: [] for name in SECTIONS}
     reported: set[str] = set()
     for pr, row in prs:
         detail = details.get(pr["id"])
         if detail is None and pr["id"] in failed_ids and row["repo"] not in reported:
-            # Also for followed PRs, which stay in Pending without their details.
+            # Also for followed PRs, which can't be checked for new commits without them.
             reported.add(row["repo"])
             errors.append(_error(row, f"Could not read reviews: {failed_ids[pr['id']]}"))
         if pr["id"] in mine_ids or detail is not None:
             if detail is None:
-                # Shown (not dropped) so the PR doesn't silently vanish; never approved.
+                # Shown (not dropped) so the PR doesn't silently vanish; never ready.
                 row |= {"mergeable_state": "unknown", "details_error": True}
                 if row["repo"] not in reported:
                     reported.add(row["repo"])
                     errors.append(_error(row, "Could not read reviews: PR not returned by GitHub"))
-                sections["mine_commented"].append(row)
+                sections["mine_action"].append(row)
                 continue
             pr = pr | detail
             summary = gh.summarize_reviews(detail["reviews"])
@@ -309,9 +324,7 @@ def build_queue(projects: list[Project]) -> dict:
                 "unresolved_threads": detail["unresolved_threads"],
                 "details_truncated": detail["details_truncated"],
             }
-        section = classify(pr, me)
-        if section:
-            sections[section].append(row)
+        sections[classify(pr, me)].append(row)
 
     return {
         "fetched_at": datetime.now(UTC).isoformat(),

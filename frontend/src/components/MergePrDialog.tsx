@@ -42,7 +42,11 @@ export function MergePrDialog({ pr }: { pr: QueuePr }) {
       setOpen(false)
     },
     onError: (e) => toast.error(`Could not merge PR #${pr.number}`, { description: e.message }),
-    onSettled: () => qc.invalidateQueries({ queryKey: ['pr-queue'] }),
+    // A merged release-flow PR also changes the Deploys page's pending commits.
+    onSettled: () => {
+      qc.invalidateQueries({ queryKey: ['pr-queue'] })
+      qc.invalidateQueries({ queryKey: ['pending'] })
+    },
   })
 
   return (
