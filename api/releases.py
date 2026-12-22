@@ -95,6 +95,7 @@ def _upsert(session: Session, project_id: int, releases: list[dict]) -> int:
         if release.created_at is not None and _aware(release.created_at) != new_created:
             # Re-created tag: its lead time (and pairing) must be recomputed.
             _reset(release)
+            moved.add(tag)
         release.created_at = new_created
         prerelease = bool(data.get("prerelease"))
         if release.prerelease != prerelease:
