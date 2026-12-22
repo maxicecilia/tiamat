@@ -414,6 +414,32 @@ def test_recreated_tag_recomputes_lead_time(client, fake_gh):
         assert r.lead_time_hours == 72.0
 
 
+def test_prereleases_are_skipped_when_pairing_releases(client, fake_gh):
+    fake_gh.releases = {
+        "acme/api": [
+            _rel("5.1.0", "2026-11-10T10:00:00Z"),
+            _rel("5.1.0-rc1", "2026-11-05T10:00:00Z", prerelease=True),
+            _rel("5.0.0", "2026-11-01T10:00:00Z"),
+        ]
+    }
+    _sync(client)
+    assert fake_gh.compares == [("acme/api", "5.0.0", "5.1.0")]
+    with Session(engine) as s:
+        rows = {r.tag: r for r in s.exec(select(Release))}
+    assert rows["5.1.0-rc1"].prerelease is True
+    assert rows["5.1.0-rc1"].enriched_at is None
+    assert rows["5.1.0"].prerelease is False
+
+    # Promoting the prerelease puts it in the chain: it and the release after it re-pair.
+    fake_gh.compares.clear()
+    fake_gh.releases["acme/api"][1] = _rel("5.1.0-rc1", "2026-11-05T10:00:00Z")
+    _sync(client)
+    assert sorted(fake_gh.compares) == [
+        ("acme/api", "5.0.0", "5.1.0-rc1"),
+        ("acme/api", "5.1.0-rc1", "5.1.0"),
+    ]
+
+
 def test_stale_running_sync_is_closed(client, fake_gh):
     from api.models import SyncRun
 

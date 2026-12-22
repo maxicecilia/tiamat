@@ -231,3 +231,20 @@ def test_jira_url_is_exposed_without_credentials(client, monkeypatch):
     assert "secret-token" not in res.text and "bot@acme.test" not in res.text
     monkeypatch.delenv("JIRA_URL")
     assert client.get("/api/metrics").json()["jira_url"] is None
+
+
+def test_prereleases_are_listed_but_not_counted(client, releases):
+    with Session(engine) as s:
+        rc = _rel(releases["acme/api"], "a3-rc1", datetime(2026, 11, 12, tzinfo=UTC), 1, True)
+        rc.prerelease = True
+        s.add(rc)
+        s.commit()
+    m = client.get("/api/metrics", params={"project_id": releases["acme/api"]}).json()
+    assert m["summary"]["deploys"] == 2
+    assert m["summary"]["failures"] == 1
+    rows = client.get("/api/releases", params={"project_id": releases["acme/api"]}).json()
+    assert [(r["tag"], r["prerelease"]) for r in rows] == [
+        ("a3-rc1", True),
+        ("a2", False),
+        ("a1", False),
+    ]
