@@ -303,9 +303,9 @@ export default function DeploysPage() {
           </p>
         </div>
         <div className="flex items-center gap-3">
-          {releaseSync.latest?.finished_at && (
-            <span className="text-xs text-muted-foreground" title={formatDateTime(releaseSync.latest.finished_at)}>
-              Releases updated {timeAgo(releaseSync.latest.finished_at)}
+          {releaseSync.synced?.finished_at && (
+            <span className="text-xs text-muted-foreground" title={formatDateTime(releaseSync.synced.finished_at)}>
+              Releases updated {timeAgo(releaseSync.synced.finished_at)}
             </span>
           )}
           <Button

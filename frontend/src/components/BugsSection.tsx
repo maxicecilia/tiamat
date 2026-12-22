@@ -7,6 +7,7 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/com
 import { Skeleton } from '@/components/ui/skeleton'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
 import { TeamChart, type TeamPoint } from '@/components/charts/TeamChart'
+import { SyncFailedNote } from '@/components/SyncFailedNote'
 import { api, type BugMetrics, type BugSummary } from '@/lib/api'
 import { formatDateTime, timeAgo } from '@/lib/time'
 import { cn } from '@/lib/utils'
@@ -100,6 +101,7 @@ export function BugsSection({
         </div>
       </div>
 
+      <SyncFailedNote run={sync.latest} label="Last Jira refresh" />
       {bugs.error && <p className="text-sm text-destructive">Could not load bugs: {bugs.error.message}</p>}
       {b && !b.synced_at && (
         <p className="rounded-lg border bg-muted/40 p-3 text-sm text-muted-foreground">
