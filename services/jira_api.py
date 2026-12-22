@@ -75,17 +75,18 @@ def _error_message(response: requests.Response) -> str:
     return "; ".join(str(m) for m in messages) or response.text[:300]
 
 
-def _post(path: str, body: dict) -> dict:
+def _request(method: str, path: str, **kwargs) -> dict:
     url, user, token = _config()
     if not (url and user and token):
         raise JiraError("JIRA_URL, JIRA_USER and JIRA_TOKEN must be set")
     try:
-        response = requests.post(
+        response = requests.request(
+            method,
             f"{url}{path}",
-            json=body,
             auth=(user, token),
             headers={"Accept": "application/json"},
             timeout=TIMEOUT,
+            **kwargs,
         )
     except requests.RequestException as exc:
         raise JiraError(f"Could not reach Jira: {exc}") from exc
@@ -96,6 +97,22 @@ def _post(path: str, body: dict) -> dict:
             f"Jira {response.status_code}: {_error_message(response)}", response.status_code
         )
     return response.json()
+
+
+def _post(path: str, body: dict) -> dict:
+    return _request("POST", path, json=body)
+
+
+def get_issue(issue_id: int | str, fields: list[str] = FIELDS) -> dict | None:
+    """One issue by id or key, or None if it was deleted or this user can't see it."""
+    try:
+        return _request(
+            "GET", f"/rest/api/3/issue/{issue_id}", params={"fields": ",".join(fields)}
+        )
+    except JiraError as exc:
+        if exc.status == 404:
+            return None
+        raise
 
 
 def search(jql: str, fields: list[str] = FIELDS) -> Iterator[dict]:

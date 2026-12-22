@@ -16,7 +16,9 @@ Days are UTC calendar days.
 
 The sync fetches, per run, every bug updated since the previous run plus every open bug,
 so the backlog stays right without refetching history. Projects new to the sync get the
-whole window.
+whole window. A stored open bug the search no longer returns was deleted, moved to another
+project or retyped: it is fetched by id and updated (so it stops counting) or deleted.
+Only bugs of the teams' current Jira projects and JIRA_BUG_TYPES are counted.
 """
 
 import logging
@@ -139,6 +141,36 @@ def _upsert(session: Session, data: dict, now: datetime) -> bool:
     return created
 
 
+def _reconcile(
+    session: Session, keys: list[str], types: list[str], seen: set[int], now: datetime
+) -> dict:
+    """Recheck stored open bugs the search did not return (every open bug in scope is in
+    it): refetch each by id, so a moved or retyped one is updated out of scope, and delete
+    the ones Jira no longer has."""
+    stale = [
+        issue
+        for issue in session.exec(
+            select(JiraIssue).where(
+                col(JiraIssue.resolved_at).is_(None),
+                col(JiraIssue.project_key).in_(keys),
+                col(JiraIssue.issue_type).in_(types),
+            )
+        )
+        if issue.id not in seen
+    ]
+    rechecked = removed = 0
+    for issue in stale:
+        data = jira.get_issue(issue.id)
+        if data is None:
+            session.delete(issue)
+            removed += 1
+        else:
+            _upsert(session, data, now)
+            rechecked += 1
+    session.commit()
+    return {"rechecked": rechecked, "removed": removed}
+
+
 def sync_bugs(session: Session, days: int = 365, run: SyncRun | None = None) -> SyncRun:
     """Fetch bugs for every team's Jira projects (see the module docstring)."""
     with _sync_lock:
@@ -164,8 +196,10 @@ def sync_bugs(session: Session, days: int = 365, run: SyncRun | None = None) -> 
             if set(keys) - known or not previous:
                 groups.append((window_since, sorted(set(keys) - known) if previous else keys))
             added = updated = 0
+            seen: set[int] = set()
             for since, group in groups:
                 for n, data in enumerate(jira.search(_jql(group, types, since)), 1):
+                    seen.add(int(data["id"]))
                     if _upsert(session, data, started):
                         added += 1
                     else:
@@ -174,6 +208,7 @@ def sync_bugs(session: Session, days: int = 365, run: SyncRun | None = None) -> 
                         session.commit()
                 session.commit()
             details |= {"added": added, "updated": updated}
+            details |= _reconcile(session, keys, types, seen, started)
             run.status = "success"
         except Exception as exc:
             if not isinstance(exc, jira.JiraError):

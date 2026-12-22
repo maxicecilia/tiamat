@@ -257,3 +257,67 @@ def test_bug_calendar_window_and_daily_by_team(jira, client):
     by_team = data["daily_by_team"]
     assert [d["created"] for d in by_team["ml"]] == [1, 0]
     assert [d["date"] for d in by_team["fnd"]] == ["2026-11-19", "2026-11-20"]
+
+
+def test_open_bugs_that_left_the_search_are_rechecked(jira, monkeypatch):
+    with Session(engine) as s:
+        bugs.sync_bugs(s, days=30)
+    moved = _issue(2, "OTHER-9", "2026-11-18T23:30:00.000-0300")  # S3-2 moved away
+    retyped = _issue(5, "S3-3", "2026-11-19T08:00:00.000+0000", type_="Task")
+    deleted_id = 4  # ML-1
+    fetched = []
+
+    def get_issue(issue_id):
+        fetched.append(issue_id)
+        return {2: moved}.get(issue_id)
+
+    # Only S3-2 and ML-1 are open bugs in scope that the next search leaves out.
+    monkeypatch.setattr(bugs.jira, "search", lambda jql: iter([*ISSUES[:1], retyped, *ISSUES[5:]]))
+    monkeypatch.setattr(bugs.jira, "get_issue", get_issue)
+    with Session(engine) as s:
+        run = bugs.sync_bugs(s, days=30)
+        assert run.status == "success", run.details
+        assert (run.details["rechecked"], run.details["removed"]) == (1, 1)
+        assert sorted(fetched) == [2, deleted_id]
+        assert s.get(JiraIssue, deleted_id) is None
+        assert s.get(JiraIssue, 2).project_key == "OTHER"
+        open_now = bugs.compute(s, days=3)["summary"]["open"]
+    assert open_now == 0
+
+
+def test_bugs_of_projects_no_team_has_do_not_count(jira, client):
+    with Session(engine) as s:
+        bugs.sync_bugs(s, days=30)
+        ml = s.exec(select(Team).where(Team.name == "ml")).one()
+        ml.jira_projects = []
+        s.add(ml)
+        s.commit()
+        data = bugs.compute(s, days=3)
+    assert "ML" not in data["jira_projects"]
+    assert data["summary"]["open"] == 1  # S3-2; ML-1 no longer counts
+
+
+def test_get_issue_returns_none_when_jira_has_no_such_issue(monkeypatch):
+    monkeypatch.setenv("JIRA_URL", "https://example.atlassian.net")
+    monkeypatch.setenv("JIRA_USER", "me@example.com")
+    monkeypatch.setenv("JIRA_TOKEN", "t")
+
+    class Resp:
+        def __init__(self, status, body):
+            self.status_code, self.ok, self._body, self.text = status, status < 400, body, ""
+
+        def json(self):
+            return self._body
+
+    answers = {"1": Resp(200, {"id": "1", "key": "S3-1"}), "2": Resp(404, {})}
+    urls = []
+
+    def fake_request(method, url, **kwargs):
+        urls.append((method, url, kwargs["params"]))
+        return answers[url.rsplit("/", 1)[1]]
+
+    monkeypatch.setattr(bugs.jira.requests, "request", fake_request)
+    assert bugs.jira.get_issue(1)["key"] == "S3-1"
+    assert bugs.jira.get_issue(2) is None
+    assert urls[0][:2] == ("GET", "https://example.atlassian.net/rest/api/3/issue/1")
+    assert "resolutiondate" in urls[0][2]["fields"]
